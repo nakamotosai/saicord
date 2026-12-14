@@ -2,9 +2,12 @@
 
 mod audio;
 mod config;
+mod output;
 mod rec;
 mod update;
 mod util;
+
+use windows_capture::monitor::Monitor;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -38,6 +41,15 @@ const WM_APP_START: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_UPDATE: u32 = WM_APP + 3;
 const WM_APP_UPGRADE_DONE: u32 = WM_APP + 4;
+const WM_APP_CHECK_DONE: u32 = WM_APP + 5;
+static CHECK_MESSAGE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+// 窗口的创建和销毁只留给主消息线程；任务启动前保存目标句柄。
+fn post_ui(tray: usize, msg: u32, code: usize) {
+    unsafe {
+        let _ = PostMessageW(Some(HWND(tray as *mut _)), msg, WPARAM(code), LPARAM(0));
+    }
+}
 
 static TRAY_ONLY: AtomicBool = AtomicBool::new(false);
 /// 有新版本时:(tag, 下载地址)
@@ -93,7 +105,7 @@ struct App {
     hfont_bold: HFONT,
     scale: f32,
     mon: RECT,
-    mon_index: usize,
+    monitor: HMONITOR,
     sel: Option<RECT>,
     drag: Option<POINT>,
     dib: Option<Dib>,
@@ -105,11 +117,15 @@ struct App {
     output: Option<String>,
     ctl: Option<rec::Control>,
     audio_stop: Arc<AtomicBool>,
-    audio_thread: Option<std::thread::JoinHandle<()>>,
+    audio_thread: Option<audio::Worker>,
+    saving: Option<std::thread::JoinHandle<Result<String, String>>>,
+    quit_after_save: bool,
+    upgrading: bool,
     first_frame: Arc<AtomicBool>,
     frame_count: Arc<AtomicU64>,
     bar_hover: i32,
     timer_pending: bool,
+    software: bool,
 }
 
 static mut APP: Option<App> = None;
@@ -180,14 +196,18 @@ fn test_mode(args: &[String]) {
             let video = VideoSettingsBuilder::new(w, h)
                 .sub_type(VideoSettingsSubType::H264)
                 .frame_rate(fps)
-                .bitrate(bitrate);
-            let audio = AudioSettingsBuilder::new().disabled(true);
-            let mut enc = match VideoEncoder::new(
-                video,
-                audio,
-                ContainerSettingsBuilder::default(),
-                &out,
-            ) {
+                .bitrate(bitrate)
+                .hardware_acceleration(!rec::software_only());
+            // 仅合成测试音，不探测也不打开任何音频设备。
+            let tone = args.iter().any(|s| s == "tone");
+            let audio = AudioSettingsBuilder::new()
+                .sample_rate(48000)
+                .channel_count(2)
+                .bit_per_sample(16)
+                .bitrate(128000)
+                .disabled(!tone);
+            let work = output::work_path(&out);
+            let mut enc = match VideoEncoder::new(video, audio, ContainerSettingsBuilder::default(), &work) {
                 Ok(e) => e,
                 Err(e) => {
                     log(&format!("encode: open failed {e}"));
@@ -207,43 +227,59 @@ fn test_mode(args: &[String]) {
                     bg[i + 3] = 255;
                 }
             }
-            let mut buf = bg.clone();
             let t0 = Instant::now();
             let mut worst = Duration::ZERO;
+            let pool = windows_capture::encoder::VideoBufferPool::default();
+            let mut count = 0;
+            let mut state = Ok(());
             for i in 0..n {
-                buf.copy_from_slice(&bg);
-                let bx = ((i * 7) % w.max(1) as u64) as u32;
-                let by = ((i * 3) % h.max(1) as u64) as u32;
-                for y in by..(by + 96).min(h) {
-                    for x in bx..(bx + 96).min(w) {
-                        let p = ((y * w + x) * 4) as usize;
-                        buf[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
-                    }
-                }
-                // 帧号条码：16 位，每位 16x16，画在缓冲顶部（落到成片底部）
-                for bit in 0..16 {
-                    let on = (i >> bit) & 1 == 1;
-                    let v = if on { 255u8 } else { 0u8 };
-                    for y in 0..16u32 {
-                        for x in 0..16u32 {
-                            let px = bit as u32 * 16 + x;
-                            let p = ((y * w + px) * 4) as usize;
-                            buf[p] = v;
-                            buf[p + 1] = v;
-                            buf[p + 2] = v;
-                            buf[p + 3] = 255;
+                let ts = (i as i64) * 10_000_000 / fps as i64;
+                if let Some(mut lease) = pool.try_acquire() {
+                    let buf = &mut lease.bytes;
+                    buf.clone_from(&bg);
+                    let bx = ((i * 7) % w.max(1) as u64) as u32;
+                    let by = ((i * 3) % h.max(1) as u64) as u32;
+                    for y in by..(by + 96).min(h) {
+                        for x in bx..(bx + 96).min(w) {
+                            let p = ((y * w + x) * 4) as usize;
+                            buf[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
                         }
                     }
+                    // 帧号条码：16 位，每位 16x16，画在缓冲顶部（落到成片底部）
+                    for bit in 0..16 {
+                        let on = (i >> bit) & 1 == 1;
+                        let v = if on { 255u8 } else { 0u8 };
+                        for y in 0..16u32 {
+                            for x in 0..16u32 {
+                                let px = bit as u32 * 16 + x;
+                            if px >= w || y >= h { continue; }
+                                let p = ((y * w + px) * 4) as usize;
+                                buf[p] = v;
+                                buf[p + 1] = v;
+                                buf[p + 2] = v;
+                                buf[p + 3] = 255;
+                            }
+                        }
+                    }
+                    let s = Instant::now();
+                    if let Err(e) = enc.send_pooled_frame(lease, ts) {
+                        state = Err(e.to_string());
+                        break;
+                    }
+                    count += 1;
+                    worst = worst.max(s.elapsed());
                 }
-                let ts = (i as i64) * 10_000_000 / fps as i64;
-                let s = Instant::now();
-                if let Err(e) = enc.send_frame_buffer(&buf, ts) {
-                    log(&format!("encode: frame {i} failed {e}"));
-                    break;
-                }
-                let d = s.elapsed();
-                if d > worst {
-                    worst = d;
+                if tone {
+                    let mut pcm = Vec::new();
+                    for j in (i * 48000 / fps as u64)..((i + 1) * 48000 / fps as u64) {
+                        let v = (3000.0 * (j as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin()) as i16;
+                        pcm.extend(v.to_le_bytes());
+                        pcm.extend(v.to_le_bytes());
+                    }
+                    if let Err(e) = enc.send_audio_buffer(&pcm, 0) {
+                        state = Err(e.to_string());
+                        break;
+                    }
                 }
                 let target = Duration::from_nanos((i + 1) * 1_000_000_000 / fps as u64);
                 let el = t0.elapsed();
@@ -251,13 +287,17 @@ fn test_mode(args: &[String]) {
                     std::thread::sleep(target - el);
                 }
             }
-            let _ = enc.finish();
+            let mux = enc.finish().map_err(|e| e.to_string());
+            if let Err(e) = output::complete(&work, &out, count, tone, state.and(mux)) {
+                log(&format!("encode failed: {e}"));
+                return;
+            }
             log(&format!(
                 "encode done: {}x{}@{} frames={} wall={:.2}s worst_send={:.1}ms",
                 w,
                 h,
                 fps,
-                n,
+                count,
                 t0.elapsed().as_secs_f64(),
                 worst.as_secs_f64() * 1000.0
             ));
@@ -275,14 +315,12 @@ fn test_mode(args: &[String]) {
             let frame_count = Arc::new(AtomicU64::new(0));
             let dev = if want_audio { audio::probe() } else { None };
             let audio_cfg = dev.map(|m| (m.sample_rate, m.channels));
-            log(&format!(
-                "capture: rect {x},{y} {w}x{h} secs={secs} audio={:?}",
-                audio_cfg
-            ));
+            log(&format!("capture: rect {x},{y} {w}x{h} secs={secs} audio={:?}", audio_cfg));
             let t_start = Instant::now();
             let fps: u32 = args.get(8).and_then(|v| v.parse().ok()).unwrap_or(60);
-            let mut ctl = match rec::start(
-                1,
+            let Ok(monitor) = Monitor::primary() else { return };
+            let ctl = match rec::start(
+                monitor,
                 (x.max(0) as u32, y.max(0) as u32, (x + w).max(0) as u32, (y + h).max(0) as u32),
                 out.clone(),
                 audio_cfg,
@@ -307,19 +345,9 @@ fn test_mode(args: &[String]) {
             let t0 = Instant::now();
             std::thread::sleep(Duration::from_secs(secs as u64));
             stop.store(true, Ordering::Relaxed);
-            if let Some(h) = audio_thread {
-                let _ = h.join();
-            }
-            let cb2 = ctl.callback();
-            let _ = ctl.stop();
-            let mut r = cb2.lock();
-            if let Some(e) = r.encoder.take() {
-                let _ = e.finish();
-            }
-            drop(r);
-            let n = frame_count.load(Ordering::Relaxed);
-            if n == 0 {
-                let _ = std::fs::remove_file(&out);
+            if let Err(e) = rec::finish(ctl, audio_thread, frame_count.clone(), out.clone(), None) {
+                log(&format!("capture failed: {e}"));
+                return;
             }
             log(&format!(
                 "capture done: frames={} wall={:.2}s out={out}",
@@ -336,10 +364,11 @@ fn test_mode(args: &[String]) {
                 let out = format!("{dir}/loop_{i}.mp4");
                 let started = Arc::new(AtomicBool::new(false));
                 let frame_count = Arc::new(AtomicU64::new(0));
-                let mut ctl = match rec::start(
-                    1,
+                let Ok(monitor) = Monitor::primary() else { return };
+                let ctl = match rec::start(
+                    monitor,
                     (3000, 1200, 3640, 1560),
-                    out,
+                    out.clone(),
                     None,
                     60,
                     started.clone(),
@@ -352,13 +381,9 @@ fn test_mode(args: &[String]) {
                     }
                 };
                 std::thread::sleep(Duration::from_secs(secs as u64));
-                let cb = ctl.callback();
-                let _ = ctl.stop();
-                let mut r = cb.lock();
-                if let Some(e) = r.encoder.take() {
-                    let _ = e.finish();
+                if let Err(e) = rec::finish(ctl, None, frame_count.clone(), out, None) {
+                    log(&format!("loop failed: {e}"));
                 }
-                drop(r);
                 unsafe {
                     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
                     let mut handles = 0u32;
@@ -434,10 +459,7 @@ fn main() {
                     Ok(h) => {
                         let _ = WaitForSingleObject(h, 15_000);
                         let _ = CloseHandle(h);
-                        log(&format!(
-                            "wait-for: pid={pid} 等 {:.2}s",
-                            t0.elapsed().as_secs_f64()
-                        ));
+                        log(&format!("wait-for: pid={pid} 等 {:.2}s", t0.elapsed().as_secs_f64()));
                     }
                     Err(e) => log(&format!("wait-for: 打不开 pid={pid}: {e}")),
                 }
@@ -463,7 +485,11 @@ fn main() {
         if lasterr == ERROR_ALREADY_EXISTS {
             match FindWindowW(CLS_TRAY, PCWSTR::null()) {
                 Ok(h) => {
-                    log(&format!("second instance: wake {:?} -> {:?}", h.0, PostMessageW(Some(h), WM_APP_START, WPARAM(0), LPARAM(0))));
+                    log(&format!(
+                        "second instance: wake {:?} -> {:?}",
+                        h.0,
+                        PostMessageW(Some(h), WM_APP_START, WPARAM(0), LPARAM(0))
+                    ));
                 }
                 Err(e) => log(&format!("second instance: tray window not found: {e}")),
             }
@@ -486,12 +512,12 @@ fn main() {
             hfont_bold: HFONT::default(),
             scale: 1.0,
             mon: RECT::default(),
-            mon_index: 1,
+            monitor: HMONITOR::default(),
             sel: None,
             drag: None,
             dib: None,
             audio_on: true,
-            audio_dev: audio::probe(),
+            audio_dev: None,
             recording: false,
             selecting: false,
             started_at: Instant::now(),
@@ -499,10 +525,14 @@ fn main() {
             ctl: None,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
+            saving: None,
+            quit_after_save: false,
+            upgrading: false,
             first_frame: Arc::new(AtomicBool::new(false)),
             frame_count: Arc::new(AtomicU64::new(0)),
             bar_hover: 0,
             timer_pending: false,
+            software: false,
         });
         register_classes(app().hinst);
         create_tray();
@@ -665,6 +695,7 @@ unsafe fn notify_balloon(title: &str, text: &str) {
 
 /// 后台线程:查版本 → 通知 UI
 fn spawn_update_check(delay_secs: u64) {
+    let tray = app().tray.0 as usize;
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(delay_secs));
         loop {
@@ -673,12 +704,7 @@ fn spawn_update_check(delay_secs: u64) {
                     if update::is_newer(&rel.tag, update::CURRENT) {
                         log(&format!("update: {} 可用({})", rel.tag, update::CURRENT));
                         *UPDATE_READY.lock() = Some((rel.tag.clone(), rel.url.clone()));
-                        unsafe {
-                            let a = app();
-                            if a.tray != HWND::default() {
-                                let _ = PostMessageW(Some(a.tray), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
-                            }
-                        }
+                        post_ui(tray, WM_APP_UPDATE, 0);
                     } else {
                         log(&format!("update: 已是最新 {}", update::CURRENT));
                     }
@@ -692,6 +718,12 @@ fn spawn_update_check(delay_secs: u64) {
 
 /// 后台线程:下载 → 替换自身 → 让 UI 重启
 fn spawn_upgrade() {
+    let a = app();
+    if a.upgrading || a.saving.is_some() || a.recording {
+        return;
+    }
+    a.upgrading = true;
+    let tray = a.tray.0 as usize;
     std::thread::spawn(move || {
         let (tag, url) = match UPDATE_READY.lock().clone() {
             Some(v) => v,
@@ -703,11 +735,13 @@ fn spawn_upgrade() {
                 }
                 Ok(rel) => {
                     log(&format!("update: 手动升级，已是最新 {}", rel.tag));
+                    post_ui(tray, WM_APP_UPGRADE_DONE, 2);
                     return;
                 }
                 Err(e) => {
                     *UPDATE_ERR.lock() = Some(e.clone());
                     log(&format!("update: 手动升级检查失败 {e}"));
+                    post_ui(tray, WM_APP_UPGRADE_DONE, 0);
                     return;
                 }
             },
@@ -731,17 +765,7 @@ fn spawn_upgrade() {
                 false
             }
         };
-        unsafe {
-            let a = app();
-            if a.tray != HWND::default() {
-                let _ = PostMessageW(
-                    Some(a.tray),
-                    WM_APP_UPGRADE_DONE,
-                    WPARAM(if ok { 1 } else { 0 }),
-                    LPARAM(0),
-                );
-            }
-        }
+        post_ui(tray, WM_APP_UPGRADE_DONE, usize::from(ok));
     });
 }
 
@@ -835,18 +859,19 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         }
         MENU_CHECK => {
             show_toast("正在检查更新…");
-            std::thread::spawn(|| {
-                match update::latest() {
+            let tray = app().tray.0 as usize;
+            std::thread::spawn(move || {
+                let message = match update::latest() {
                     Ok(rel) if update::is_newer(&rel.tag, update::CURRENT) => {
-                        *UPDATE_READY.lock() = Some((rel.tag.clone(), rel.url.clone()));
-                        unsafe {
-                            let a = app();
-                            let _ = PostMessageW(Some(a.tray), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
-                        }
+                        *UPDATE_READY.lock() = Some((rel.tag, rel.url));
+                        post_ui(tray, WM_APP_UPDATE, 0);
+                        return;
                     }
-                    Ok(_) => unsafe { show_toast(&format!("已是最新版本 {}", update::CURRENT)) },
-                    Err(e) => unsafe { show_toast(&format!("检查失败：{e}")) },
-                }
+                    Ok(_) => format!("已是最新版本 {}", update::CURRENT),
+                    Err(e) => format!("检查失败：{e}"),
+                };
+                *CHECK_MESSAGE.lock() = Some(message);
+                post_ui(tray, WM_APP_CHECK_DONE, 0);
             });
         }
         MENU_CONFIG => open_config(),
@@ -874,11 +899,13 @@ unsafe fn open_config() {
 
 unsafe fn quit_app() {
     let a = app();
-    if a.recording {
+    if a.recording || a.saving.is_some() {
+        a.quit_after_save = true;
         stop_record();
+        return;
     }
     if a.tray != HWND::default() {
-        let mut nid = NOTIFYICONDATAW {
+        let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: a.tray,
             uID: 1,
@@ -893,6 +920,18 @@ unsafe fn quit_app() {
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_TIMER if wp.0 == 3 => {
+            poll_recording();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if app().recording {
+                finish_record(Some("显示设置已变化"));
+            } else if app().selecting || app().bar != HWND::default() {
+                cancel_selection();
+            }
+            LRESULT(0)
+        }
         WM_APP_START => {
             start_selection();
             LRESULT(0)
@@ -914,11 +953,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_APP_UPDATE => {
-            let tag = UPDATE_READY
-                .lock()
-                .as_ref()
-                .map(|(t, _)| t.clone())
-                .unwrap_or_default();
+            if app().recording {
+                return LRESULT(0);
+            }
+            let tag = UPDATE_READY.lock().as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
             notify_balloon(
                 &format!("saicord {} 可用", tag),
                 "在托盘图标上右键，点「升级」就会自动下载并重启。",
@@ -926,8 +964,17 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             show_toast(&format!("新版本 {}：右键托盘图标选「升级」", tag));
             LRESULT(0)
         }
+        WM_APP_CHECK_DONE => {
+            if let Some(text) = CHECK_MESSAGE.lock().take() {
+                show_toast(&text);
+            }
+            LRESULT(0)
+        }
         WM_APP_UPGRADE_DONE => {
-            if wp.0 == 1 {
+            app().upgrading = false;
+            if wp.0 == 2 {
+                show_toast("已是最新版本");
+            } else if wp.0 == 1 {
                 show_toast("升级完成，正在重启…");
                 // 新进程要等旧进程彻底退出再抢单实例互斥，否则会被判成
                 // 「第二个实例」直接退出。用 --wait-for <pid> 做握手，不经过 shell。
@@ -963,53 +1010,72 @@ fn cursor_point() -> POINT {
     p
 }
 
-unsafe fn monitor_under_cursor() -> (RECT, String) {
-    let p = cursor_point();
-    let hmon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFOEXW::default();
-    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-    let _ = GetMonitorInfoW(hmon, &mut mi as *mut _ as *mut MONITORINFO);
-    let name = String::from_utf16_lossy(&mi.szDevice)
-        .trim_end_matches('\0')
-        .to_string();
-    (mi.monitorInfo.rcMonitor, name)
-}
-
-fn monitor_index_for(device: &str) -> usize {
-    device
-        .rsplit("DISPLAY")
-        .next()
-        .and_then(|n| n.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(1)
+unsafe fn monitor_under_cursor() -> Option<(RECT, HMONITOR)> {
+    let hmon = MonitorFromPoint(cursor_point(), MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO::default();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(hmon, &mut mi).as_bool().then_some((mi.rcMonitor, hmon))
 }
 
 unsafe fn make_fonts() {
     let a = app();
     let px = s(15);
+    for font in [a.hfont, a.hfont_bold] {
+        if font != HFONT::default() {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
     a.hfont = CreateFontW(
-        -px, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32, w!("Microsoft YaHei UI"),
+        -px,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        DEFAULT_PITCH.0 as u32,
+        w!("Microsoft YaHei UI"),
     );
     a.hfont_bold = CreateFontW(
-        -px, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32, w!("Microsoft YaHei UI"),
+        -px,
+        0,
+        0,
+        0,
+        FW_SEMIBOLD.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        DEFAULT_PITCH.0 as u32,
+        w!("Microsoft YaHei UI"),
     );
 }
 
 unsafe fn start_selection() {
     let a = app();
-    if a.recording || a.selecting {
-            return;
+    if a.saving.is_some() {
+        show_toast("录屏正在保存，请稍候");
+        return;
+    }
+    if a.recording || a.selecting || a.bar != HWND::default() || a.upgrading {
+        return;
     }
     open_overlay();
 }
 
 unsafe fn open_overlay() {
-    let (mon, name) = monitor_under_cursor();
-    let idx = monitor_index_for(&name);
+    let Some((mon, monitor)) = monitor_under_cursor() else {
+        notify_balloon("无法框选", "未找到指针所在的显示器");
+        return;
+    };
     let w = mon.right - mon.left;
     let h = mon.bottom - mon.top;
 
@@ -1019,7 +1085,7 @@ unsafe fn open_overlay() {
         a.overlay = HWND::default();
     }
     a.mon = mon;
-    a.mon_index = idx;
+    a.monitor = monitor;
     a.sel = None;
     a.drag = None;
     a.selecting = true;
@@ -1043,14 +1109,7 @@ unsafe fn open_overlay() {
     let old = SelectObject(mem, HGDIOBJ(bmp.0));
     ReleaseDC(None, screen);
 
-    a.dib = Some(Dib {
-        hdc: mem,
-        bmp,
-        old,
-        ptr: ptr as *mut u32,
-        w,
-        h,
-    });
+    a.dib = Some(Dib { hdc: mem, bmp, old, ptr: ptr as *mut u32, w, h });
 
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
@@ -1209,17 +1268,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_LBUTTONDOWN => {
             let p = lparam_point(lp);
             let a = app();
-            let screen = POINT {
-                x: a.mon.left + p.x,
-                y: a.mon.top + p.y,
-            };
+            let screen = POINT { x: a.mon.left + p.x, y: a.mon.top + p.y };
             a.drag = Some(screen);
-            a.sel = Some(RECT {
-                left: screen.x,
-                top: screen.y,
-                right: screen.x + 1,
-                bottom: screen.y + 1,
-            });
+            a.sel = Some(RECT { left: screen.x, top: screen.y, right: screen.x + 1, bottom: screen.y + 1 });
             paint_overlay();
             LRESULT(0)
         }
@@ -1227,10 +1278,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let p = lparam_point(lp);
             let a = app();
             if let Some(origin) = a.drag {
-                let screen = POINT {
-                    x: a.mon.left + p.x,
-                    y: a.mon.top + p.y,
-                };
+                let screen = POINT { x: a.mon.left + p.x, y: a.mon.top + p.y };
                 a.sel = Some(RECT {
                     left: origin.x.min(screen.x),
                     top: origin.y.min(screen.y),
@@ -1258,6 +1306,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 }
                 free_dib();
                 destroy_frames();
+                a.audio_dev = audio::probe();
                 create_frame(sel);
                 show_bar();
             } else {
@@ -1324,33 +1373,18 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let (bw, bh) = (bar_w(), bar_h());
-            let full = RECT {
-                left: 0,
-                top: 0,
-                right: bw,
-                bottom: bh,
-            };
+            let full = RECT { left: 0, top: 0, right: bw, bottom: bh };
             fill(hdc, &full, C_BG);
 
             let a = app();
             let pad = s(6);
-            let mut r = RECT {
-                left: s(8),
-                top: pad,
-                right: s(96),
-                bottom: bh - pad,
-            };
+            let mut r = RECT { left: s(8), top: pad, right: s(96), bottom: bh - pad };
             if a.bar_hover == 1 {
                 fill(hdc, &r, C_HOVER);
             }
             draw_label(hdc, "● 开始", &mut r, true, C_ACCENT);
 
-            let mut r = RECT {
-                left: s(100),
-                top: pad,
-                right: s(196),
-                bottom: bh - pad,
-            };
+            let mut r = RECT { left: s(100), top: pad, right: s(196), bottom: bh - pad };
             if a.bar_hover == 2 {
                 fill(hdc, &r, C_HOVER);
             }
@@ -1363,12 +1397,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             };
             draw_label(hdc, audio_text, &mut r, false, C_MUTED);
 
-            let mut r = RECT {
-                left: s(200),
-                top: pad,
-                right: bw - s(8),
-                bottom: bh - pad,
-            };
+            let mut r = RECT { left: s(200), top: pad, right: bw - s(8), bottom: bh - pad };
             if a.bar_hover == 3 {
                 fill(hdc, &r, C_HOVER);
             }
@@ -1398,6 +1427,9 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_LBUTTONUP => {
             let p = lparam_point(lp);
             let a = app();
+            if hwnd != a.bar || a.recording || a.saving.is_some() {
+                return LRESULT(0);
+            }
             if (s(8)..s(96)).contains(&p.x) {
                 begin_record();
             } else if (s(100)..s(196)).contains(&p.x) {
@@ -1420,42 +1452,82 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 // ---------------------------------------------------------------- recording
 
+// 使用 Win32 的物理像素矩形；负虚拟桌面坐标也是有效坐标。
+// H.264 奇数尺寸只向内收一像素，不能包含录制边框。
+fn local_crop(mon: RECT, sel: RECT) -> Option<(u32, u32, u32, u32)> {
+    if sel.left < mon.left
+        || sel.right > mon.right
+        || sel.top < mon.top
+        || sel.bottom > mon.bottom
+        || sel.right <= sel.left
+        || sel.bottom <= sel.top
+    {
+        return None;
+    }
+    let x = (sel.left - mon.left) as u32;
+    let y = (sel.top - mon.top) as u32;
+    let w = ((sel.right - sel.left) as u32) & !1;
+    let h = ((sel.bottom - sel.top) as u32) & !1;
+    (w >= 2 && h >= 2).then_some((x, y, x + w, y + h))
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    #[test]
+    fn negative_origin_and_odd_extent() {
+        let m = RECT { left: -3840, top: -200, right: 0, bottom: 1960 };
+        let s = RECT { left: -3001, top: 0, right: -100, bottom: 1081 };
+        assert_eq!(local_crop(m, s), Some((839, 200, 3739, 1280)));
+        assert!(local_crop(m, RECT { right: 1, ..s }).is_none());
+        assert!(local_crop(m, RECT { bottom: -1, ..s }).is_none());
+        assert!(local_crop(RECT { bottom: 720, ..m }, s).is_none());
+    }
+}
+
 unsafe fn begin_record() {
     let a = app();
     let Some(sel) = a.sel else { return };
-    // 硬件编码器（NVENC）对最小分辨率有限制：约 145×49，留点余量
+    if a.recording || a.saving.is_some() || a.upgrading || a.bar == HWND::default() {
+        return;
+    }
+    let mut mi = MONITORINFO::default();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let Some(crop) = local_crop(a.mon, sel)
+        .filter(|_| GetMonitorInfoW(a.monitor, &mut mi).as_bool() && mi.rcMonitor == a.mon)
+    else {
+        cancel_selection();
+        show_toast("显示设置已变化，请重新框选");
+        return;
+    };
+    let out = match output::destination() {
+        Ok(out) => out,
+        Err(e) => {
+            show_toast(&e);
+            return;
+        }
+    };
     if sel.right - sel.left < 160 || sel.bottom - sel.top < 64 {
         show_toast("选区太小：至少 160×64 像素");
+        return;
+    }
+    if SetTimer(Some(a.tray), 3, 250, None) == 0 {
+        show_toast("无法启动录制状态监测，请重试");
         return;
     }
     let _ = DestroyWindow(a.bar);
     a.bar = HWND::default();
 
-    let crop = (
-        (sel.left - a.mon.left) as u32,
-        (sel.top - a.mon.top) as u32,
-        (sel.right - a.mon.left) as u32,
-        (sel.bottom - a.mon.top) as u32,
-    );
-
-    let out = util::desktop_dir()
-        .join(format!("录屏_{}.mp4", util::now_stamp()))
-        .to_string_lossy()
-        .to_string();
-
-    // 启动时设备可能还没就绪，开录前再探一次
-    if a.audio_dev.is_none() && a.audio_on {
+    if a.audio_on {
         a.audio_dev = audio::probe();
     }
-    let audio_cfg = if a.audio_on {
-        a.audio_dev.map(|m| (m.sample_rate, m.channels))
-    } else {
-        None
-    };
+    let audio_cfg = if a.audio_on { a.audio_dev.map(|m| (m.sample_rate, m.channels)) } else { None };
     a.first_frame = Arc::new(AtomicBool::new(false));
     a.frame_count = Arc::new(AtomicU64::new(0));
 
-    // 编码器初始化要 ~1s：先给用户看到录制框和计时条，再去启动采集
+    if a.toast != HWND::default() {
+        let _ = DestroyWindow(a.toast);
+    }
     a.started_at = Instant::now();
     a.timer_pending = true;
     a.recording = true;
@@ -1465,7 +1537,7 @@ unsafe fn begin_record() {
     create_chip(sel);
 
     match rec::start(
-        a.mon_index,
+        Monitor::from_raw_hmonitor(a.monitor.0),
         crop,
         out.clone(),
         audio_cfg,
@@ -1478,22 +1550,28 @@ unsafe fn begin_record() {
             a.ctl = Some(ctl);
             a.output = Some(out);
             a.audio_stop = Arc::new(AtomicBool::new(false));
+            a.software = !hw;
             if !hw {
-                log("rec: 硬件编码不可用,已降级为软件编码");
-                show_toast("硬件编码不可用,已用软件编码录制(高分辨率/高帧率可能掉帧)");
+                log(if rec::software_only() {
+                    "已指定软件编码"
+                } else {
+                    "硬件不可用，改为软件编码"
+                });
+            }
+            if a.audio_on && audio_cfg.is_none() {
+                log("系统声不可用，本次只录画面");
             }
 
             if let Some(info) = a.audio_dev.filter(|_| a.audio_on) {
                 let handle = audio::spawn(info, cb, a.first_frame.clone(), a.audio_stop.clone());
                 a.audio_thread = Some(handle);
             }
-
         }
         Err(e) => {
+            let _ = KillTimer(Some(a.tray), 3);
             log(&format!("rec start failed: {e}"));
             a.recording = false;
-            // 编码器可能已经建了半个文件，删掉别留垃圾
-            let _ = std::fs::remove_file(&out);
+
             destroy_frames();
             if a.chip != HWND::default() {
                 let _ = DestroyWindow(a.chip);
@@ -1549,7 +1627,11 @@ unsafe fn create_chip(sel: RECT) {
     if y < a.mon.top {
         y = sel.bottom + s(10);
     }
-    let x = sel.left;
+    // 接近全屏时只保留托盘和停止键，不把计时条挤进录制区或别的屏幕。
+    if y + h > a.mon.bottom {
+        return;
+    }
+    let x = sel.left.clamp(a.mon.left, (a.mon.right - w).max(a.mon.left));
     if let Ok(hwnd) = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         CLS_CHIP,
@@ -1572,61 +1654,87 @@ unsafe fn create_chip(sel: RECT) {
 }
 
 unsafe fn stop_record() {
+    finish_record(None);
+}
+
+unsafe fn finish_record(interruption: Option<&'static str>) {
     let a = app();
     if !a.recording {
         return;
     }
     a.recording = false;
-
-    a.audio_stop.store(true, Ordering::Relaxed);
-    if let Some(handle) = a.audio_thread.take() {
-        let _ = handle.join();
-    }
-
-    let mut save_err = None;
-    if let Some(ctl) = a.ctl.take() {
-        let cb = ctl.callback();
-        let _ = ctl.stop();
-        let mut rec = cb.lock();
-        if let Some(enc) = rec.encoder.take() {
-            if let Err(e) = enc.finish() {
-                log(&format!("finish failed: {e}"));
-                save_err = Some(e.to_string());
-            }
+    a.audio_stop.store(true, Ordering::Release);
+    let sound = a.audio_thread.take();
+    let ctl = a.ctl.take();
+    let out = a.output.take();
+    let frames = a.frame_count.clone();
+    let silent = a.audio_on && sound.is_none();
+    a.saving = Some(std::thread::spawn(move || {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let result = match (ctl, out) {
+            (Some(ctl), Some(out)) => rec::finish(ctl, sound, frames, out, interruption).map(|path| {
+                let name = std::path::Path::new(&path).file_name().unwrap_or_default().to_string_lossy();
+                if silent {
+                    format!("已保存（系统声不可用）：{name}")
+                } else {
+                    format!("已保存到桌面：{name}")
+                }
+            }),
+            _ => Err("录制会话不完整".into()),
+        };
+        if com.is_ok() {
+            CoUninitialize();
         }
-    }
-
+        result
+    }));
     destroy_frames();
     if a.chip != HWND::default() {
         let _ = DestroyWindow(a.chip);
         a.chip = HWND::default();
     }
+    a.sel = None;
+}
 
-    let secs = a.started_at.elapsed().as_secs_f64();
-    log(&format!(
-        "record stop: frames={} secs={:.2} expected≈{}",
-        a.frame_count.load(Ordering::Relaxed),
-        secs,
-        (secs * a.cfg.fps as f64).round() as u64
-    ));
-
-    let out = a.output.take().unwrap_or_default();
-    let name = std::path::Path::new(&out)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| out.clone());
-    let frames = a.frame_count.load(Ordering::Relaxed);
-    match save_err {
-        Some(e) => {
-            let _ = std::fs::remove_file(&out);
-            show_toast(&format!("保存失败：{e}"));
+unsafe fn poll_recording() {
+    let a = app();
+    if a.recording {
+        let error = if a.ctl.as_ref().is_some_and(|ctl| ctl.is_finished()) {
+            Some("采集提前退出")
+        } else if a.audio_thread.as_ref().is_some_and(|h| h.is_finished()) {
+            Some("系统声采集中断")
+        } else if !a.first_frame.load(Ordering::Acquire) && a.started_at.elapsed() > Duration::from_secs(12) {
+            Some("启动超时，未收到首帧")
+        } else if a.ctl.as_ref().is_some_and(|ctl| {
+            let cb = ctl.callback();
+            let ended =
+                cb.try_lock().is_some_and(|rec| rec.encoder.as_ref().is_some_and(|e| e.worker_ended()));
+            ended
+        }) {
+            Some("编码器提前退出")
+        } else {
+            None
+        };
+        if error.is_some() {
+            finish_record(error);
         }
-        None if frames == 0 => {
-            // 一帧都没采到：MF 仍然会写出一个 0 字节的坏文件
-            let _ = std::fs::remove_file(&out);
-            show_toast("没录到画面，已取消");
+    } else if a.saving.as_ref().is_some_and(|h| h.is_finished()) {
+        let _ = KillTimer(Some(a.tray), 3);
+        let result =
+            a.saving.take().unwrap().join().unwrap_or_else(|_| Err("封装线程异常，已保留临时文件".into()));
+        match result {
+            Ok(msg) => {
+                log(&msg);
+                show_toast(&msg);
+            }
+            Err(e) => {
+                log(&format!("保存异常：{e}"));
+                show_toast(&format!("保存异常：{e}"));
+            }
         }
-        None => show_toast(&format!("已保存到桌面：{name}")),
+        if a.quit_after_save {
+            quit_app();
+        }
     }
 }
 
@@ -1636,12 +1744,7 @@ unsafe extern "system" fn chip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let (w, h) = (s(208), s(38));
-            let full = RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            };
+            let full = RECT { left: 0, top: 0, right: w, bottom: h };
             fill(hdc, &full, C_BG);
             let a = app();
             // 编码器要 ~1s 才出第一帧：这之前显示「启动中」，计时从第一帧开始
@@ -1655,20 +1758,14 @@ unsafe extern "system" fn chip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             } else {
                 "● 启动中".to_string()
             };
-            let mut r = RECT {
-                left: s(10),
-                top: 0,
-                right: s(96),
-                bottom: h,
-            };
+            let mut r = RECT { left: s(10), top: 0, right: s(96), bottom: h };
             draw_label(hdc, &label, &mut r, true, C_ACCENT);
-            let mut r = RECT {
-                left: s(96),
-                top: 0,
-                right: w - s(8),
-                bottom: h,
+            let mut r = RECT { left: s(96), top: 0, right: w - s(8), bottom: h };
+            let hint = if a.software {
+                format!("软编 · {}", a.cfg.stop_hotkey)
+            } else {
+                format!("{} 停止", a.cfg.stop_hotkey)
             };
-            let hint = format!("{} 停止", a.cfg.stop_hotkey);
             draw_label(hdc, &hint, &mut r, false, C_MUTED);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1704,6 +1801,13 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 
 unsafe fn show_toast(text: &str) {
     let a = app();
+    if a.recording {
+        log(text);
+        return;
+    }
+    if a.toast != HWND::default() {
+        let _ = DestroyWindow(a.toast);
+    }
     let w = s(460);
     let h = s(64);
     let x = a.mon.left + (a.mon.right - a.mon.left - w) / 2;
@@ -1737,12 +1841,7 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let (w, h) = (s(460), s(64));
-            let full = RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            };
+            let full = RECT { left: 0, top: 0, right: w, bottom: h };
             fill(hdc, &full, C_BG);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Vec<u16>;
             if !ptr.is_null() {
@@ -1751,17 +1850,27 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let old = SelectObject(hdc, HGDIOBJ(a.hfont.0));
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, C_TEXT);
-                let mut r = RECT {
-                    left: s(16),
-                    top: 0,
-                    right: w - s(16),
-                    bottom: h,
-                };
-                DrawTextW(hdc, &mut buf, &mut r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                let mut r = RECT { left: s(16), top: 0, right: w - s(16), bottom: h };
+                DrawTextW(
+                    hdc,
+                    &mut buf,
+                    &mut r,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
                 SelectObject(hdc, old);
             }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Vec<u16>;
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+            }
+            if app().toast == hwnd {
+                app().toast = HWND::default();
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_TIMER => {
             let _ = DestroyWindow(hwnd);

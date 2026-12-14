@@ -36,13 +36,13 @@ Esc / 右键 = 取消框选，回托盘。
 
 ```
 # 键名写法：Ctrl / Alt / Shift / Win 用 + 连接
-fps          = 120     # 三档：30=低 / 60=中 / 120=高
+fps          = 60      # 三档：30=低 / 60=中 / 120=高
 update_check = on      # 启动时查新版本，on / off
 start_hotkey = F8
 stop_hotkey  = F9
 ```
 
-帧率也可以在托盘右键菜单里点「帧率：高 120 fps」循环切换（30 → 60 → 120），会写回配置文件，下次录制生效。默认 **120fps（高）**。
+帧率也可以在托盘右键菜单里点「帧率」循环切换（30 → 60 → 120），会写回配置文件，下次录制生效。新配置默认 **60 fps**，已有配置（含 120 fps）不自动修改。录制大区域影响流畅性时，可切到 30 或 60 fps。
 
 支持 `F8`、`F9`、`Shift+F8`、`Ctrl+Alt+R`、单字母等。工具条上的提示会跟着变。
 
@@ -68,7 +68,7 @@ stop_hotkey  = F9
 |---|---|
 | 抓屏 | Windows Graphics Capture（D3D11 侧 `CopySubresourceRegion` 裁切，只回读选区） |
 | 编码 | Media Foundation 硬件 H.264 + AAC，MP4 封装 |
-| 音频 | WASAPI loopback 采默认播放设备，float32→16-bit PCM 直接送编码器 |
+| 音频 | WASAPI loopback 采默认播放设备，共享音频引擎转换成 48 kHz 双声道 PCM16 |
 | 选区遮罩 | 分层窗口 + per-pixel alpha（`UpdateLayeredWindow`） |
 | 界面 | 原生 Win32，无 GUI 框架 |
 
@@ -83,9 +83,16 @@ cargo build --release
 
 需要 Rust 1.85+(依赖 `windows-capture` 使用 edition 2024)和 MSVC 工具链。
 
+## 录制与保存
+
+- 先按时间戳节流，再申请两个可复用的像素缓冲槽之一。编码跟不上时跳过新帧，保留原时间轴，不累积历史画面。两个槽只限制待处理像素数据，并非整个进程的内存上限。
+- F9 后后台封装并检查轨道、时长，再改名为正式文件。在录制和保存期间不能重复开始；退出会等封装完成。选区外放不下计时条时用停止快捷键或托盘菜单。
+- 同名已有文件不会被覆盖。遇到磁盘写入、采集、音频或校验错误时，非空的 `*.partial.mp4` 留在目标目录，未封装完成的文件不保证能播放。先复制临时文件再尝试修复。
+- 系统声音始终是电脑播放声，不包含麦克风。若启录前无法打开设备，保存提示会标记为无系统声。
+
 ## 排障
 
-- **起录那一下弹「启动录制失败」**:日志在 `%LOCALAPPDATA%\saicord\saicord.log`。saicord 优先用 GPU 硬件编码(Media Foundation),硬件编码建不出拓扑时会**自动降级为软件编码**并提示一次,仍能出片,只是高分辨率/高帧率可能掉帧。
+- **起录那一下弹「启动录制失败」**:日志在 `%LOCALAPPDATA%\saicord\saicord.log`。saicord 优先用 GPU 硬件编码(Media Foundation),遇到不支持的编码配置时会**尝试软件编码**，计时条标明「软编」。磁盘、选区等问题不重试。
 - `--no-hw` 直接强制软件编码(硬件编码在这台机器上不可用时用):`saicord.exe --no-hw`。
 - 想恢复硬件编码:日志里出现 `0xC00D6D60` / `0xC00D715F` 时说明本机 MF 的硬件编码被系统的 GRL 拦住了。把 `C:\Windows\WinSxS\amd64_microsoft-windows-mfgrl_*\Active.GRL` 与 `Pending.GRL` 复制到 `%ProgramData%\Microsoft\MF\`(需管理员,立即生效),再重启 saicord。
 - `vendor/windows-capture/`:上游 2.0.1 的本地补丁(给编码器加软件编码开关),原因与升级重打步骤见 `vendor/windows-capture/PATCH.md`。
@@ -93,9 +100,9 @@ cargo build --release
 ## 已知限制
 
 - 只覆盖光标所在的显示器；跨屏框选不支持
-- 选区最小 32×32 逻辑像素
+- 框选至少 32×32 逻辑像素，编码要求至少 160×64 物理像素；奇数宽高向内收至偶数
 - 只录系统声音（扬声器），不录麦克风；两者不做混音
-- 停止只认快捷键 / 点击计时条
+- 停止支持快捷键 / 点击计时条 / 托盘菜单
 
 ## Roadmap
 
@@ -106,6 +113,8 @@ cargo build --release
 
 ## English
 
+New profiles default to 60 fps; existing settings are preserved. Capture skips frames before GPU readback when both video slots are busy. Saving is asynchronous. Non-empty partial files remain available after errors and existing recordings are never overwritten.
+
 Minimal region screen recorder for Windows. Drag a rectangle, press start, press F9, get an MP4 with system audio on your Desktop. Built in Rust on Windows Graphics Capture + Media Foundation — no Electron, no ffmpeg, no editor UI.
 
 ## 许可
@@ -115,6 +124,6 @@ MIT
 ## 已知限制
 
 - 硬件编码器要求选区不小于约 145×49 像素，界面已限制为 160×64
-- 高刷新率显示器（144Hz）上录 60fps 会有约 4% 重复帧（143Hz 除不尽 60fps），录 30fps 时为 0
+- 帧率是目标而非保证；高负载时优先保持操作流畅，日志分别记录主动节流和编码积压造成的跳帧
 - 点「开始」到真正出画面约 1 秒（编码器初始化），这段时间计时条显示「启动中」且不计时
 - 关闭声音时 MP4 里仍会带一条空的音轨（编码库实现限制，0 字节）

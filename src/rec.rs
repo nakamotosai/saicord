@@ -1,16 +1,13 @@
-//! 采集 + 编码 + 麦克风。
-//!
-//! 屏幕用 Windows Graphics Capture（GPU 侧裁切，只回读选区），
-//! 编码走 Media Foundation 硬件 H.264，音频由 cpal 采麦克风后交给同一个编码器。
-
+//! WGC 裁切、反压、H.264 编码和系统声音。
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use windows_capture::d3d11::StagingTexture;
+use windows_capture::encoder::{VideoBufferPool, VideoEncoderError};
+use windows_capture::monitor::Monitor;
 
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
-    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
-    VideoSettingsSubType,
+    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder, VideoSettingsSubType,
 };
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -26,7 +23,7 @@ pub struct Flags {
     /// 相对显示器左上角的裁切矩形 (x0, y0, x1, y1)，物理像素
     pub crop: (u32, u32, u32, u32),
     pub out: String,
-    /// Some((采样率, 声道数)) 表示要录麦克风
+    /// Some((采样率, 声道数)) 表示录制系统声
     pub audio: Option<(u32, u16)>,
     pub fps: u32,
     pub started: Arc<AtomicBool>,
@@ -38,21 +35,43 @@ pub struct Flags {
 
 pub struct Recorder {
     pub encoder: Option<VideoEncoder>,
+    pub work_file: String,
     crop: (u32, u32, u32, u32),
-    buf: Vec<u8>,
+    staging: Option<StagingTexture>,
+    pool: VideoBufferPool,
     started: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
-    /// 上一帧送编码器的时间戳（100ns）；-1 = 还没送过
-    last_ts: i64,
-    /// 目标帧间隔（100ns）
-    period: i64,
+    cadence: Cadence,
+    pub skipped: u64,
+    pub backpressure: u64,
+}
+
+/// 按绝对时间分槽，不在每帧累积取整误差。即使堵塞也不补发过期帧。
+pub(crate) struct Cadence {
+    fps: u32,
+    epoch: Option<i64>,
+    next: i128,
+}
+impl Cadence {
+    pub fn new(fps: u32) -> Self {
+        Self { fps: fps.max(1), epoch: None, next: 0 }
+    }
+    pub fn due(&mut self, ts: i64) -> bool {
+        let start = *self.epoch.get_or_insert(ts);
+        let delta = i128::from(ts) - i128::from(start);
+        // 允许小于 1/10 帧的采集抖动，避免在边界反复少取一帧。
+        let now = delta * i128::from(self.fps) + 1_000_000;
+        if now < self.next {
+            return false;
+        }
+        self.next = (now / 10_000_000 + 1) * 10_000_000;
+        true
+    }
 }
 
 impl Recorder {
-    pub fn push_audio(&mut self, pcm: &[u8]) {
-        if let Some(enc) = self.encoder.as_mut() {
-            let _ = enc.send_audio_buffer(pcm, 0);
-        }
+    pub fn push_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.encoder.as_mut().ok_or("音频编码器已关闭")?.send_audio_buffer(pcm, 0).map_err(|e| e.to_string())
     }
 }
 
@@ -89,25 +108,21 @@ impl GraphicsCaptureApiHandler for Recorder {
         };
 
         let t_enc = std::time::Instant::now();
-        let encoder = VideoEncoder::new(
-            video,
-            audio,
-            ContainerSettingsBuilder::default(),
-            &ctx.flags.out,
-        )?;
-        crate::log(&format!(
-            "encoder init: {:.0}ms",
-            t_enc.elapsed().as_secs_f64() * 1000.0
-        ));
+        let work_file = crate::output::work_path(&ctx.flags.out);
+        let encoder = VideoEncoder::new(video, audio, ContainerSettingsBuilder::default(), &work_file)?;
+        crate::log(&format!("encoder init: {:.0}ms", t_enc.elapsed().as_secs_f64() * 1000.0));
 
         Ok(Self {
             encoder: Some(encoder),
+            work_file,
             crop: ctx.flags.crop,
-            buf: Vec::new(),
+            staging: None,
+            pool: VideoBufferPool::default(),
+            skipped: 0,
+            backpressure: 0,
             started: ctx.flags.started,
             frames: ctx.flags.frames,
-            last_ts: -1,
-            period: (10_000_000 / ctx.flags.fps.max(1) as i64).max(1),
+            cadence: Cadence::new(ctx.flags.fps),
         })
     }
 
@@ -117,47 +132,59 @@ impl GraphicsCaptureApiHandler for Recorder {
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         let ts = frame.timestamp()?.Duration;
-        // 送帧门限：目标间隔的 45%。WGC 按显示器刷新出帧（143Hz），
-        // 全部回读太浪费；放行略快于目标，让编码器自己挑最接近 1/fps 的那帧。
-        if self.last_ts >= 0 && ts - self.last_ts < self.period * 45 / 100 {
+        let enc = self.encoder.as_mut().ok_or("编码器已关闭")?;
+        if enc.worker_ended() {
+            return Err("编码器提前退出".into());
+        }
+        if !self.cadence.due(ts) {
+            self.skipped += 1;
             return Ok(());
         }
-        self.last_ts = ts;
+        // 先拿名额再回读。慢编码器只跳帧，不阻塞桌面合成线程、不补录旧帧。
+        let Some(mut lease) = self.pool.try_acquire() else {
+            self.backpressure += 1;
+            return Ok(());
+        };
         let (x0, y0, x1, y1) = self.crop;
-
-        let mut fb = frame.buffer_crop(x0, y0, x1, y1)?;
+        let mut fb = frame.buffer_crop_cached(x0, y0, x1, y1, Some(&mut self.staging))?;
         let w = fb.width() as usize;
         let h = fb.height() as usize;
         let pitch = fb.row_pitch() as usize;
         let raw = fb.as_raw_buffer();
 
         let need = w * h * 4;
-        if self.buf.len() != need {
-            self.buf.resize(need, 0);
+        if lease.bytes.len() != need {
+            lease.bytes.resize(need, 0);
         }
         // Media Foundation 的 buffer 路径要 bottom-up：顺便在这里翻转。
         for y in 0..h {
             let src = y * pitch;
             let dst = (h - 1 - y) * w * 4;
-            self.buf[dst..dst + w * 4].copy_from_slice(&raw[src..src + w * 4]);
+            lease.bytes[dst..dst + w * 4].copy_from_slice(&raw[src..src + w * 4]);
         }
 
+        drop(fb);
+        enc.send_pooled_frame(lease, ts)?;
         self.frames.fetch_add(1, Ordering::Relaxed);
-        self.started.store(true, Ordering::Relaxed);
-        if let Some(enc) = self.encoder.as_mut() {
-            enc.send_frame_buffer(&self.buf, ts)?;
-        }
+        self.started.store(true, Ordering::Release);
         Ok(())
     }
 }
 
-/// 硬件编码被系统拒绝时的可执行提示(GRL 缺失是最常见原因)。
-fn hw_hint(e: &RecError) -> &'static str {
-    let s = e.to_string();
-    if s.contains("0xC00D6D60") || s.contains("0xC00D715F") {
-        "硬件编码不可用(Media Foundation GRL 缺失或被吊销);修复:把 C:\\Windows\\WinSxS\\amd64_microsoft-windows-mfgrl_*\\Active.GRL 与 Pending.GRL 复制到 %ProgramData%\\Microsoft\\MF\\(需管理员)"
-    } else {
-        "硬件编码不可用"
+// 仅对编码拓扑初始化失败重试，磁盘、显示器和 WGC 错误原样返回。
+fn retry_software(err: &RecError) -> bool {
+    use windows_capture::capture::GraphicsCaptureApiError;
+    let Some(GraphicsCaptureApiError::NewHandlerError(handler)) =
+        err.downcast_ref::<GraphicsCaptureApiError<RecError>>()
+    else {
+        return false;
+    };
+    match handler.downcast_ref::<VideoEncoderError>() {
+        Some(VideoEncoderError::UnsupportedProfile(_)) => true,
+        Some(VideoEncoderError::WindowsError(e)) => {
+            matches!(e.code().0 as u32, 0xC00D6D60 | 0xC00D715F | 0xC00D5212 | 0xC00D36B4)
+        }
+        _ => false,
     }
 }
 
@@ -168,10 +195,13 @@ pub fn set_software_only(on: bool) {
     SOFTWARE_ONLY.store(on, Ordering::Relaxed);
 }
 
-/// 启动采集与编码:优先硬件编码,建不出硬件拓扑时自动降级软件编码。
-/// 返回 (控制块, 是否用上了硬件编码)。
+pub fn software_only() -> bool {
+    SOFTWARE_ONLY.load(Ordering::Relaxed)
+}
+
+/// 优先允许硬件加速，仅对不支持的编码拓扑改用软件编码。
 pub fn start(
-    monitor_index: usize,
+    monitor: Monitor,
     crop: (u32, u32, u32, u32),
     out: String,
     audio: Option<(u32, u16)>,
@@ -180,28 +210,17 @@ pub fn start(
     frames: Arc<AtomicU64>,
 ) -> Result<(Control, bool), RecError> {
     if !SOFTWARE_ONLY.load(Ordering::Relaxed) {
-        match start_with(
-            monitor_index,
-            crop,
-            out.clone(),
-            audio,
-            fps,
-            started.clone(),
-            frames.clone(),
-            true,
-        ) {
+        match start_with(monitor, crop, out.clone(), audio, fps, started.clone(), frames.clone(), true) {
             Ok(c) => return Ok((c, true)),
-            Err(e) => crate::log(&format!(
-                "rec::start: {} ({e});改用软件编码重试",
-                hw_hint(&e)
-            )),
+            Err(e) if retry_software(&e) => crate::log(&format!("硬件编码初始化失败：{e}；重试软件编码")),
+            Err(e) => return Err(e),
         }
     }
-    start_with(monitor_index, crop, out, audio, fps, started, frames, false).map(|c| (c, false))
+    start_with(monitor, crop, out, audio, fps, started, frames, false).map(|c| (c, false))
 }
 
 fn start_with(
-    monitor_index: usize,
+    monitor: Monitor,
     crop: (u32, u32, u32, u32),
     out: String,
     audio: Option<(u32, u16)>,
@@ -210,33 +229,161 @@ fn start_with(
     frames: Arc<AtomicU64>,
     hw: bool,
 ) -> Result<Control, RecError> {
-    let t0 = std::time::Instant::now();
-    let monitor = windows_capture::monitor::Monitor::from_index(monitor_index)?;
-    let t_mon = t0.elapsed();
+    // 可设置的系统上保留高帧率；旧版 Windows 不传未支持的自定义选项。
+    let min_interval =
+        if windows_capture::graphics_capture_api::GraphicsCaptureApi::is_minimum_update_interval_supported()
+            .unwrap_or(false)
+        {
+            MinimumUpdateIntervalSettings::Custom(std::time::Duration::ZERO)
+        } else {
+            MinimumUpdateIntervalSettings::Default
+        };
     let settings = Settings::new(
         monitor,
         CursorCaptureSettings::WithCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(Duration::ZERO),
+        min_interval,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        Flags {
-            crop,
-            out,
-            audio,
-            fps,
-            started,
-            frames,
-            hw,
-        },
+        Flags { crop, out, audio, fps, started, frames, hw },
     );
     let t1 = std::time::Instant::now();
     let ctl = Recorder::start_free_threaded(settings)?;
-    crate::log(&format!(
-        "rec::start: hw={hw} monitor={:.0}ms thread={:.0}ms",
-        t_mon.as_secs_f64() * 1000.0,
-        t1.elapsed().as_secs_f64() * 1000.0
-    ));
+    crate::log(&format!("rec::start: hw={hw} fps={fps} thread={:.0}ms", t1.elapsed().as_secs_f64() * 1000.0));
     Ok(ctl)
+}
+/// 只在后台线程调用。即使采集已失败也必须让编码器收尾，保留可恢复的数据。
+pub fn finish(
+    ctl: Control,
+    audio: Option<crate::audio::Worker>,
+    frames: Arc<AtomicU64>,
+    out: String,
+    interrupted: Option<&'static str>,
+) -> Result<String, String> {
+    let has_audio = audio.is_some();
+    let sound = match audio {
+        Some(t) => t.join().unwrap_or_else(|_| Err("系统声音线程异常".into())),
+        None => Ok(()),
+    };
+    let cb = ctl.callback();
+    let ended = ctl.is_finished();
+    let stop = ctl.stop().map_err(|e| e.to_string());
+    let (work, encoder) = {
+        let mut rec = cb.lock();
+        crate::log(&format!(
+            "送帧={} 节流={} 反压={}",
+            frames.load(Ordering::Relaxed),
+            rec.skipped,
+            rec.backpressure
+        ));
+        (rec.work_file.clone(), rec.encoder.take())
+    };
+    let mux =
+        encoder.ok_or_else(|| "找不到编码器".to_owned()).and_then(|e| e.finish().map_err(|e| e.to_string()));
+    let state = if let Some(reason) = interrupted {
+        Err(reason.into())
+    } else if ended {
+        Err("采集已提前结束".into())
+    } else {
+        Ok(())
+    };
+    let status = mux.and(stop).and(sound).and(state);
+    crate::output::complete(&work, &out, frames.load(Ordering::Relaxed), has_audio, status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cadence_preserves_time_and_user_settings() {
+        for (source, target) in [(60, 30), (144, 60), (144, 120), (60, 120), (120, 60)] {
+            let mut c = Cadence::new(target);
+            let n = (0..source * 60).filter(|i| c.due(i * 10_000_000 / source)).count();
+            assert_eq!(n, (source.min(target as i64) * 60) as usize);
+            assert!(!c.due(0));
+            assert!(c.due(86400 * 10_000_000));
+            assert!(!c.due(86400 * 10_000_000 + 1));
+        }
+    }
+    #[test]
+    fn leases_bound_even_a_stalled_consumer() {
+        let p = VideoBufferPool::default();
+        let mut a = p.try_acquire().unwrap();
+        a.bytes.resize(1234, 1);
+        let _b = p.try_acquire().unwrap();
+        assert!(p.try_acquire().is_none());
+        let addr = a.bytes.as_ptr();
+        drop(a);
+        assert_eq!(p.try_acquire().unwrap().bytes.as_ptr(), addr);
+    }
+    #[test]
+    fn never_retry_io_as_hardware() {
+        use windows_capture::capture::GraphicsCaptureApiError::NewHandlerError;
+        let err: RecError = Box::new(NewHandlerError::<RecError>(
+            VideoEncoderError::IoError(std::io::Error::other("disk full")).into(),
+        ));
+        assert!(!retry_software(&err));
+        let unsupported: RecError = Box::new(NewHandlerError::<RecError>(
+            VideoEncoderError::UnsupportedProfile("profile".into()).into(),
+        ));
+        assert!(retry_software(&unsupported));
+    }
+}
+
+// 虚拟时钟，不创建大队列：旧版只统计帧数；新版实际使用同一套生产帧池。
+// 复现：cargo test --release slow_encoder -- --nocapture
+#[cfg(test)]
+mod performance {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    #[test]
+    fn slow_encoder() {
+        const INPUT: i64 = 144;
+        const SECS: i64 = 60;
+        for (w, h, consumer) in [(1920, 1080, 40), (3840, 2160, 24)] {
+            for fps in [60, 120] {
+                let start = Instant::now();
+                let mut old_queued = 0i64;
+                let mut old_last = -1;
+                let mut old_accepted = 0;
+                let mut old_peak = 0;
+                let mut c = Cadence::new(fps);
+                let pool = VideoBufferPool::default();
+                let mut q = VecDeque::new();
+                let (mut sent, mut peak, mut skipped, mut full) = (0, 0, 0, 0);
+                for i in 0..INPUT * SECS {
+                    let ts = i * 10_000_000 / INPUT;
+                    if i * consumer / INPUT > (i - 1) * consumer / INPUT {
+                        q.pop_front();
+                        old_queued = (old_queued - 1).max(0);
+                    }
+                    if old_last < 0 || ts - old_last >= 10_000_000 / (fps as i64) * 45 / 100 {
+                        old_last = ts;
+                        old_queued += 1;
+                        old_accepted += 1;
+                        old_peak = old_peak.max(old_queued);
+                    }
+                    if !c.due(ts) {
+                        skipped += 1;
+                        continue;
+                    }
+                    if let Some(lease) = pool.try_acquire() {
+                        q.push_back(lease);
+                        peak = peak.max(q.len());
+                        sent += 1;
+                    } else {
+                        full += 1;
+                    }
+                }
+                let payload = w * h * 4;
+                assert_eq!(sent + skipped + full, INPUT * SECS);
+                assert!(peak <= 2 && old_peak > 100);
+                assert_eq!(sent - q.len() as i64, SECS * consumer - 1);
+                println!("{w}x{h} target={fps} consumer={consumer} virtual={SECS}s old_sent={old_accepted} old_peak={old_peak} new_sent={sent} new_peak={peak} cadence_skip={skipped} pressure_drop={full} payload_bytes={payload} simulation_us={}",start.elapsed().as_micros());
+            }
+        }
+    }
 }

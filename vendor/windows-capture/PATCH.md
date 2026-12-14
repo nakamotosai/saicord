@@ -1,7 +1,14 @@
 # 本地补丁:windows-capture 2.0.1
 
-这个目录是 <https://crates.io/crates/windows-capture> **2.0.1** 的原样源码 + 一处改动,
+这个目录是 <https://crates.io/crates/windows-capture> **2.0.1** 的本地维护版,
 由 `Cargo.toml` 的 `[patch.crates-io]` 挂上。
+
+## v0.6.2 增量（旧补丁不包含以下修改）
+
+- encoder.rs：两槽 BGRA 租约，视频/音频同步队列分别上限 2 帧 / 256 包，非阻塞入队；关闭发送端触发 EOS，异步错误保留到 finish。普通 send 方法也可能返回 QueueFull，不要在采集回调等待。
+- 文件输出用 create_new，调用方传唯一临时路径，封装验收后再发布。硬件拓扑只对支持性失败重试。
+- frame.rs：新增 buffer_crop_cached，复用同一设备上的暂存纹理，校验裁切终点。缓存仅限同一会话。
+- 升级上游时除下方旧补丁外，还需迁移上述改动并跑项目的慢消费者与合成编码测试。
 
 ## 为什么改
 

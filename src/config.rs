@@ -21,7 +21,7 @@ impl Default for Config {
         Self {
             start_hotkey: "F8".into(),
             stop_hotkey: "F9".into(),
-            fps: 120,
+            fps: 60,
             update_check: true,
         }
     }
@@ -41,9 +41,13 @@ pub fn load() -> Config {
         save(&cfg);
         return cfg;
     };
+    parse(&text)
+}
+
+fn parse(text: &str) -> Config {
     let mut cfg = Config::default();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -154,4 +158,16 @@ fn vk_for(name: &str) -> Option<u32> {
         _ => return None,
     };
     Some(vk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn config_comments_and_existing_fps() {
+        let cfg = parse("fps = 30 # 三档\nupdate_check = off # 关闭\nstart_hotkey = F7 # 开始");
+        assert_eq!((cfg.fps, cfg.update_check, cfg.start_hotkey.as_str()), (30, false, "F7"));
+        assert_eq!(parse("").fps, 60);
+        assert_eq!(parse("fps=120").fps, 120);
+    }
 }

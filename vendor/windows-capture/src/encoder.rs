@@ -183,6 +183,15 @@ impl ImageEncoder {
 #[derive(thiserror::Error, Debug)]
 /// Errors emitted by [`VideoEncoder`] during configuration, streaming, or finalization.
 pub enum VideoEncoderError {
+    /// Producer must never wait inside the WGC callback.
+    #[error("Encoder input queue is full")]
+    QueueFull,
+    /// Preserve the join handle for finish(), which reports the actual error.
+    #[error("Transcoder stopped before end of input")]
+    WorkerEnded,
+    /// A hardware or software encoding profile could not be prepared.
+    #[error("Transcode profile is not supported: {0}")]
+    UnsupportedProfile(String),
     /// A Windows Runtime/Win32 API call failed.
     ///
     /// Wraps [`windows::core::Error`].
@@ -230,6 +239,43 @@ pub enum VideoEncoderSource {
     DirectX(SendDirectX<IDirect3DSurface>),
     /// A raw BGRA sample buffer.
     Buffer(Vec<u8>),
+    /// Two reusable slots, reserved *before* GPU readback.
+    Pooled(VideoBuffer),
+}
+
+const VIDEO_SLOTS: usize = 2;
+const AUDIO_PACKETS: usize = 256;
+
+/// Non-blocking admission for the capture hot path. Dropping a lease on any
+/// return path recycles its allocation. No additional BGRA clone at enqueue.
+#[derive(Clone)]
+pub struct VideoBufferPool(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl Default for VideoBufferPool {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(vec![Vec::new(); VIDEO_SLOTS])))
+    }
+}
+
+impl VideoBufferPool {
+    /// Returns None when both buffers are in flight.
+    pub fn try_acquire(&self) -> Option<VideoBuffer> {
+        let bytes = self.0.lock().pop()?;
+        Some(VideoBuffer { bytes, pool: self.clone() })
+    }
+}
+
+/// A reusable BGRA buffer held until the sample is copied.
+pub struct VideoBuffer {
+    /// Pixel storage, bottom-up.
+    pub bytes: Vec<u8>,
+    pool: VideoBufferPool,
+}
+
+impl Drop for VideoBuffer {
+    fn drop(&mut self) {
+        self.pool.0.lock().push(std::mem::take(&mut self.bytes));
+    }
 }
 
 /// Audio sources used by [`VideoEncoder`]. The encoder takes ownership of the bytes.
@@ -694,8 +740,8 @@ pub struct VideoEncoder {
     first_timestamp: Option<TimeSpan>,
 
     // Channels
-    frame_sender: mpsc::Sender<Option<(VideoEncoderSource, TimeSpan)>>,
-    audio_sender: mpsc::Sender<Option<(AudioEncoderSource, TimeSpan)>>,
+    frame_sender: mpsc::SyncSender<Option<(VideoEncoderSource, TimeSpan)>>,
+    audio_sender: mpsc::SyncSender<Option<(AudioEncoderSource, TimeSpan)>>,
 
     // MSS event tokens
     sample_requested: i64,
@@ -721,6 +767,13 @@ pub struct VideoEncoder {
     target_color_format: ColorFormat,
 
     cached_surface: Option<CachedSurface>,
+}
+
+fn send_error<T>(err: mpsc::TrySendError<T>) -> VideoEncoderError {
+    match err {
+        mpsc::TrySendError::Full(_) => VideoEncoderError::QueueFull,
+        mpsc::TrySendError::Disconnected(_) => VideoEncoderError::WorkerEnded,
+    }
 }
 
 impl VideoEncoder {
@@ -777,6 +830,7 @@ impl VideoEncoder {
         audio_receiver: AudioFrameReceiver,
         audio_block_align: u32,
         audio_sample_rate: u32,
+        fault: Arc<AtomicBool>,
     ) -> Result<i64, VideoEncoderError> {
         let token = media_stream_source.SampleRequested(&TypedEventHandler::<
             MediaStreamSource,
@@ -792,6 +846,7 @@ impl VideoEncoder {
             // Always offload blocking work to the thread pool; never block the MSS event
             // thread.
             let deferral = request.GetDeferral()?;
+            let fault = fault.clone();
 
             if is_audio {
                 if is_audio_disabled {
@@ -802,30 +857,33 @@ impl VideoEncoder {
                     let audio_receiver = audio_receiver.clone();
                     ThreadPool::RunWithPriorityAndOptionsAsync(
                         &WorkItemHandler::new(move |_| {
-                            let value = audio_receiver.lock().recv();
-                            match value {
-                                Ok(Some((source, timestamp))) => {
-                                    let sample = match source {
-                                        AudioEncoderSource::Buffer(bytes) => {
-                                            let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
-                                            let sample = MediaStreamSample::CreateFromBuffer(&buf, timestamp)?;
-                                            // Duration = (frames / sample_rate) in 100ns ticks
-                                            // frames = bytes / block_align
-                                            let frames = (bytes.len() as u32) / audio_block_align;
-                                            let duration_ticks =
-                                                (frames as i64) * 10_000_000i64 / (audio_sample_rate as i64);
-                                            sample.SetDuration(TimeSpan { Duration: duration_ticks })?;
-                                            sample
-                                        }
-                                    };
-                                    request_clone.SetSample(&sample)?;
+                            let result = (|| -> windows::core::Result<()> {
+                                let value = audio_receiver.lock().recv();
+                                match value {
+                                    Ok(Some((source, timestamp))) => {
+                                        let sample = match source {
+                                            AudioEncoderSource::Buffer(bytes) => {
+                                                let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
+                                                let sample = MediaStreamSample::CreateFromBuffer(&buf, timestamp)?;
+                                                // Duration = (frames / sample_rate) in 100ns ticks
+                                                // frames = bytes / block_align
+                                                let frames = (bytes.len() as u32) / audio_block_align;
+                                                let duration_ticks =
+                                                    (frames as i64) * 10_000_000i64 / (audio_sample_rate as i64);
+                                                sample.SetDuration(TimeSpan { Duration: duration_ticks })?;
+                                                sample
+                                            }
+                                        };
+                                        request_clone.SetSample(&sample)?;
+                                    }
+                                    Ok(None) | Err(_) => {
+                                        request_clone.SetSample(None)?;
+                                    }
                                 }
-                                Ok(None) | Err(_) => {
-                                    request_clone.SetSample(None)?;
-                                }
-                            }
-                            deferral.Complete()?;
-                            Ok(())
+                                Ok(())
+                            })();
+                            // Even on copy/SetSample failure the outstanding request must be released.
+                            result.and(deferral.Complete()).inspect_err(|_| fault.store(true, atomic::Ordering::Release))
                         }),
                         WorkItemPriority::Normal,
                         WorkItemOptions::None,
@@ -839,26 +897,33 @@ impl VideoEncoder {
                 let frame_receiver = frame_receiver.clone();
                 ThreadPool::RunWithPriorityAndOptionsAsync(
                     &WorkItemHandler::new(move |_| {
-                        let value = frame_receiver.lock().recv();
-                        match value {
-                            Ok(Some((source, timestamp))) => {
-                                let sample = match source {
-                                    VideoEncoderSource::DirectX(surface) => {
-                                        MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?
-                                    }
-                                    VideoEncoderSource::Buffer(bytes) => {
-                                        let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
-                                        MediaStreamSample::CreateFromBuffer(&buf, timestamp)?
-                                    }
-                                };
-                                request_clone.SetSample(&sample)?;
+                        let result = (|| -> windows::core::Result<()> {
+                            let value = frame_receiver.lock().recv();
+                            match value {
+                                Ok(Some((source, timestamp))) => {
+                                    let sample = match source {
+                                        VideoEncoderSource::DirectX(surface) => {
+                                            MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?
+                                        }
+                                        VideoEncoderSource::Pooled(lease) => {
+                                            let buf = CryptographicBuffer::CreateFromByteArray(&lease.bytes)?;
+                                            MediaStreamSample::CreateFromBuffer(&buf, timestamp)?
+                                        }
+                                        VideoEncoderSource::Buffer(bytes) => {
+                                            let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
+                                            MediaStreamSample::CreateFromBuffer(&buf, timestamp)?
+                                        }
+                                    };
+                                    request_clone.SetSample(&sample)?;
+                                }
+                                Ok(None) | Err(_) => {
+                                    request_clone.SetSample(None)?;
+                                }
                             }
-                            Ok(None) | Err(_) => {
-                                request_clone.SetSample(None)?;
-                            }
-                        }
-                        deferral.Complete()?;
-                        Ok(())
+                            Ok(())
+                        })();
+                        // Even on copy/SetSample failure the outstanding request must be released.
+                        result.and(deferral.Complete()).inspect_err(|_| fault.store(true, atomic::Ordering::Release))
                     }),
                     WorkItemPriority::Normal,
                     WorkItemOptions::None,
@@ -929,12 +994,13 @@ impl VideoEncoder {
             Ok(())
         }))?;
 
-        let (frame_sender, frame_receiver_raw) = mpsc::channel::<Option<(VideoEncoderSource, TimeSpan)>>();
-        let (audio_sender, audio_receiver_raw) = mpsc::channel::<Option<(AudioEncoderSource, TimeSpan)>>();
+        let (frame_sender, frame_receiver_raw) = mpsc::sync_channel::<Option<(VideoEncoderSource, TimeSpan)>>(VIDEO_SLOTS);
+        let (audio_sender, audio_receiver_raw) = mpsc::sync_channel::<Option<(AudioEncoderSource, TimeSpan)>>(AUDIO_PACKETS);
 
         let frame_receiver = Arc::new(Mutex::new(frame_receiver_raw));
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
 
+        let error_notify = Arc::new(AtomicBool::new(false));
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
             is_video_disabled,
@@ -943,15 +1009,30 @@ impl VideoEncoder {
             audio_receiver,
             audio_block_align,
             audio_sr,
+            error_notify.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
         media_transcoder.SetHardwareAccelerationEnabled(video_hw_accel)?;
 
-        File::create(path)?;
-        let path = fs::canonicalize(path)?.to_string_lossy()[4..].to_string();
-        let path = Path::new(&path);
-        let path = &HSTRING::from(path.as_os_str().to_os_string());
+        // Never truncate existing recordings (even for command-line jobs).
+        File::create_new(path)?;
+        struct NewFile<'a>(&'a Path, bool);
+        impl Drop for NewFile<'_> {
+            fn drop(&mut self) {
+                if !self.1 && fs::metadata(self.0).is_ok_and(|m| m.len() == 0) {
+                    let _ = fs::remove_file(self.0);
+                }
+            }
+        }
+        let mut output = NewFile(path, false);
+        let canonical = fs::canonicalize(path)?;
+        let raw = canonical.to_string_lossy();
+        let normalized = match raw.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string(),
+        };
+        let path = &HSTRING::from(normalized);
 
         let file = StorageFile::GetFileFromPathAsync(path)?.join()?;
         let media_stream_output = file.OpenAsync(FileAccessMode::ReadWrite)?.join()?;
@@ -964,20 +1045,23 @@ impl VideoEncoder {
             )?
             .join()?;
 
-        let error_notify = Arc::new(AtomicBool::new(false));
+        if !transcode.CanTranscode()? {
+            return Err(VideoEncoderError::UnsupportedProfile(format!("{:?}", transcode.FailureReason()?)));
+        }
         let transcode_thread = thread::spawn({
             let error_notify = error_notify.clone();
             move || -> Result<(), VideoEncoderError> {
-                let result = transcode.TranscodeAsync();
+                let result = transcode.TranscodeAsync().and_then(|op| op.join());
                 if result.is_err() {
-                    error_notify.store(true, atomic::Ordering::Relaxed);
+                    error_notify.store(true, atomic::Ordering::Release);
                 }
-                result?.join()?;
+                result?;
                 drop(media_transcoder);
                 Ok(())
             }
         });
 
+        output.1 = true;
         Ok(Self {
             first_timestamp: None,
             frame_sender,
@@ -1079,12 +1163,13 @@ impl VideoEncoder {
             Ok(())
         }))?;
 
-        let (frame_sender, frame_receiver_raw) = mpsc::channel::<Option<(VideoEncoderSource, TimeSpan)>>();
-        let (audio_sender, audio_receiver_raw) = mpsc::channel::<Option<(AudioEncoderSource, TimeSpan)>>();
+        let (frame_sender, frame_receiver_raw) = mpsc::sync_channel::<Option<(VideoEncoderSource, TimeSpan)>>(VIDEO_SLOTS);
+        let (audio_sender, audio_receiver_raw) = mpsc::sync_channel::<Option<(AudioEncoderSource, TimeSpan)>>(AUDIO_PACKETS);
 
         let frame_receiver = Arc::new(Mutex::new(frame_receiver_raw));
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
 
+        let error_notify = Arc::new(AtomicBool::new(false));
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
             is_video_disabled,
@@ -1093,6 +1178,7 @@ impl VideoEncoder {
             audio_receiver,
             audio_block_align,
             audio_sr,
+            error_notify.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -1102,15 +1188,17 @@ impl VideoEncoder {
             .PrepareMediaStreamSourceTranscodeAsync(&media_stream_source, &stream, &media_encoding_profile)?
             .join()?;
 
-        let error_notify = Arc::new(AtomicBool::new(false));
+        if !transcode.CanTranscode()? {
+            return Err(VideoEncoderError::UnsupportedProfile(format!("{:?}", transcode.FailureReason()?)));
+        }
         let transcode_thread = thread::spawn({
             let error_notify = error_notify.clone();
             move || -> Result<(), VideoEncoderError> {
-                let result = transcode.TranscodeAsync();
+                let result = transcode.TranscodeAsync().and_then(|op| op.join());
                 if result.is_err() {
-                    error_notify.store(true, atomic::Ordering::Relaxed);
+                    error_notify.store(true, atomic::Ordering::Release);
                 }
-                result?.join()?;
+                result?;
                 drop(media_transcoder);
                 Ok(())
             }
@@ -1208,12 +1296,10 @@ impl VideoEncoder {
             self.build_padded_surface(frame)?
         };
 
-        self.frame_sender.send(Some((VideoEncoderSource::DirectX(surface), timestamp)))?;
+        self.frame_sender.try_send(Some((VideoEncoderSource::DirectX(surface), timestamp))).map_err(send_error)?;
 
-        if self.error_notify.load(atomic::Ordering::Relaxed)
-            && let Some(t) = self.transcode_thread.take()
-        {
-            t.join().expect("Failed to join transcode thread")?;
+        if self.worker_ended() {
+            return Err(VideoEncoderError::WorkerEnded);
         }
 
         Ok(())
@@ -1246,25 +1332,42 @@ impl VideoEncoder {
             self.build_padded_surface(frame)?
         };
 
-        self.frame_sender.send(Some((VideoEncoderSource::DirectX(surface), video_ts)))?;
+        self.frame_sender.try_send(Some((VideoEncoderSource::DirectX(surface), video_ts))).map_err(send_error)?;
 
         // Audio timestamp from running sample count
         let frames_in_buf = (audio_buffer.len() as u32) / self.audio_block_align;
         let audio_ts_ticks = ((self.audio_samples_sent as i128) * 10_000_000i128) / (self.audio_sample_rate as i128);
         let audio_ts = TimeSpan { Duration: audio_ts_ticks as i64 };
 
-        self.audio_sender.send(Some((AudioEncoderSource::Buffer(audio_buffer.to_vec()), audio_ts)))?;
+        self.audio_sender.try_send(Some((AudioEncoderSource::Buffer(audio_buffer.to_vec()), audio_ts))).map_err(send_error)?;
 
         // Advance counter after stamping
         self.audio_samples_sent = self.audio_samples_sent.saturating_add(frames_in_buf as u64);
 
-        if self.error_notify.load(atomic::Ordering::Relaxed)
-            && let Some(t) = self.transcode_thread.take()
-        {
-            t.join().expect("Failed to join transcode thread")?;
+        if self.worker_ended() {
+            return Err(VideoEncoderError::WorkerEnded);
         }
 
         Ok(())
+    }
+
+    /// Non-consuming status check: finish() must still join the worker.
+    pub fn worker_ended(&self) -> bool {
+        self.error_notify.load(atomic::Ordering::Acquire)
+            || self.transcode_thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Transfer ownership; the consumer returns the lease after it copies the sample.
+    pub fn send_pooled_frame(&mut self, lease: VideoBuffer, timestamp: i64) -> Result<(), VideoEncoderError> {
+        if self.is_video_disabled {
+            return Err(VideoEncoderError::VideoDisabled);
+        }
+        if self.worker_ended() {
+            return Err(VideoEncoderError::WorkerEnded);
+        }
+        let first = self.first_timestamp.get_or_insert(TimeSpan { Duration: timestamp });
+        let time = TimeSpan { Duration: timestamp - first.Duration };
+        self.frame_sender.try_send(Some((VideoEncoderSource::Pooled(lease), time))).map_err(send_error)
     }
 
     /// Sends a raw frame buffer (owned inside). Returns immediately.
@@ -1284,12 +1387,10 @@ impl VideoEncoder {
             }
         };
 
-        self.frame_sender.send(Some((VideoEncoderSource::Buffer(buffer.to_vec()), timestamp)))?;
+        self.frame_sender.try_send(Some((VideoEncoderSource::Buffer(buffer.to_vec()), timestamp))).map_err(send_error)?;
 
-        if self.error_notify.load(atomic::Ordering::Relaxed)
-            && let Some(t) = self.transcode_thread.take()
-        {
-            t.join().expect("Failed to join transcode thread")?;
+        if self.worker_ended() {
+            return Err(VideoEncoderError::WorkerEnded);
         }
 
         Ok(())
@@ -1311,14 +1412,12 @@ impl VideoEncoder {
         let audio_ts_ticks = ((self.audio_samples_sent as i128) * 10_000_000i128) / (self.audio_sample_rate as i128);
         let timestamp = TimeSpan { Duration: audio_ts_ticks as i64 };
 
-        self.audio_sender.send(Some((AudioEncoderSource::Buffer(buffer.to_vec()), timestamp)))?;
+        self.audio_sender.try_send(Some((AudioEncoderSource::Buffer(buffer.to_vec()), timestamp))).map_err(send_error)?;
 
         self.audio_samples_sent = self.audio_samples_sent.saturating_add(frames_in_buf as u64);
 
-        if self.error_notify.load(atomic::Ordering::Relaxed)
-            && let Some(t) = self.transcode_thread.take()
-        {
-            t.join().expect("Failed to join transcode thread")?;
+        if self.worker_ended() {
+            return Err(VideoEncoderError::WorkerEnded);
         }
 
         Ok(())
@@ -1327,15 +1426,13 @@ impl VideoEncoder {
     /// Finishes the encoding and performs any necessary cleanup.
     #[inline]
     pub fn finish(mut self) -> Result<(), VideoEncoderError> {
-        // 1) Signal EOS on both streams.
-        let _ = self.frame_sender.send(None);
-        let _ = self.audio_sender.send(None);
-
+        // Closing the senders drains outstanding frames and signals EOF even when
+        // both queues are full. Never block attempting to enqueue sentinel data.
         // 2) **Close the channels** so any further recv() returns Err immediately. We replace the fields
         //    with dummy senders and drop the originals now.
         {
-            let (dummy_tx_v, _dummy_rx_v) = mpsc::channel::<Option<(VideoEncoderSource, TimeSpan)>>();
-            let (dummy_tx_a, _dummy_rx_a) = mpsc::channel::<Option<(AudioEncoderSource, TimeSpan)>>();
+            let (dummy_tx_v, _dummy_rx_v) = mpsc::sync_channel::<Option<(VideoEncoderSource, TimeSpan)>>(VIDEO_SLOTS);
+            let (dummy_tx_a, _dummy_rx_a) = mpsc::sync_channel::<Option<(AudioEncoderSource, TimeSpan)>>(AUDIO_PACKETS);
 
             let old_v = std::mem::replace(&mut self.frame_sender, dummy_tx_v);
             let old_a = std::mem::replace(&mut self.audio_sender, dummy_tx_a);
@@ -1345,12 +1442,13 @@ impl VideoEncoder {
 
         // 3) Wait for the transcoder to flush and finalize.
         if let Some(transcode_thread) = self.transcode_thread.take() {
-            transcode_thread.join().expect("Failed to join transcode thread")?;
+            transcode_thread.join().map_err(|_| VideoEncoderError::WorkerEnded)??;
         }
 
-        // 4) Unhook events after pipeline has completed.
-        self.media_stream_source.RemoveStarting(self.starting)?;
-        self.media_stream_source.RemoveSampleRequested(self.sample_requested)?;
+        if self.error_notify.load(atomic::Ordering::Acquire) {
+            return Err(VideoEncoderError::WorkerEnded);
+        }
+        // Drop unhooks callbacks. Cleanup is not a failed media write.
 
         Ok(())
     }
@@ -1359,13 +1457,9 @@ impl VideoEncoder {
 impl Drop for VideoEncoder {
     #[inline]
     fn drop(&mut self) {
-        // Try to signal EOS, then **close** the channels before waiting.
-        let _ = self.frame_sender.send(None);
-        let _ = self.audio_sender.send(None);
-
         // Close channels early in Drop too (same trick as in finish()).
-        let (dummy_tx_v, _dummy_rx_v) = mpsc::channel::<Option<(VideoEncoderSource, TimeSpan)>>();
-        let (dummy_tx_a, _dummy_rx_a) = mpsc::channel::<Option<(AudioEncoderSource, TimeSpan)>>();
+        let (dummy_tx_v, _dummy_rx_v) = mpsc::sync_channel::<Option<(VideoEncoderSource, TimeSpan)>>(VIDEO_SLOTS);
+        let (dummy_tx_a, _dummy_rx_a) = mpsc::sync_channel::<Option<(AudioEncoderSource, TimeSpan)>>(AUDIO_PACKETS);
 
         let old_v = std::mem::replace(&mut self.frame_sender, dummy_tx_v);
         let old_a = std::mem::replace(&mut self.audio_sender, dummy_tx_a);

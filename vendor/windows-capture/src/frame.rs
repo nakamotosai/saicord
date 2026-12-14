@@ -192,14 +192,42 @@ impl<'a> Frame<'a> {
         end_x: u32,
         end_y: u32,
     ) -> Result<FrameBuffer<'_>, Error> {
-        if start_x >= end_x || start_y >= end_y {
+        self.buffer_crop_cached(start_x, start_y, end_x, end_y, None)
+    }
+
+    /// Reuse a staging texture for a fixed capture session/device. The frame
+    /// buffer borrows the cache until unmapped, so it cannot be reused early.
+    pub fn buffer_crop_cached<'b>(
+        &'b mut self,
+        start_x: u32,
+        start_y: u32,
+        end_x: u32,
+        end_y: u32,
+        cache: Option<&'b mut Option<StagingTexture>>,
+    ) -> Result<FrameBuffer<'b>, Error> {
+        if start_x >= end_x || start_y >= end_y || end_x > self.width() || end_y > self.height() {
             return Err(Error::InvalidSize);
         }
 
         let texture_width = end_x - start_x;
         let texture_height = end_y - start_y;
 
-        let staging = StagingTexture::new(self.d3d_device, texture_width, texture_height, self.desc.Format)?;
+        let new_staging = || StagingTexture::new(self.d3d_device, texture_width, texture_height, self.desc.Format);
+        let mut owned = None;
+        let mut borrowed = None;
+        let staging = if let Some(slot) = cache {
+            if slot.as_ref().is_none_or(|texture| {
+                let desc = texture.desc();
+                desc.Width != texture_width || desc.Height != texture_height || desc.Format != self.desc.Format
+            }) {
+                *slot = Some(new_staging()?);
+            }
+            borrowed = slot.as_mut();
+            borrowed.as_deref().expect("cached staging texture")
+        } else {
+            owned = Some(new_staging()?);
+            owned.as_ref().expect("owned staging texture")
+        };
 
         // Box settings
         let resource_box = D3D11_BOX { left: start_x, top: start_y, front: 0, right: end_x, bottom: end_y, back: 1 };
@@ -218,9 +246,12 @@ impl<'a> Frame<'a> {
             );
         }
 
-        let mapped_texture = MappedStagingTexture::map_owned(self.context, staging)?;
-
-        Ok(FrameBuffer::from_mapped(mapped_texture, texture_width, texture_height, self.color_format))
+        let mapped = if let Some(staging) = borrowed {
+            MappedStagingTexture::map_borrowed(self.context, staging)?
+        } else {
+            MappedStagingTexture::map_owned(self.context, owned.expect("owned staging texture"))?
+        };
+        Ok(FrameBuffer::from_mapped(mapped, texture_width, texture_height, self.color_format))
     }
 
     /// Gets the frame buffer without the title bar.

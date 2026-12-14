@@ -8,15 +8,13 @@ pub fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-pub fn desktop_dir() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let desktop = home.join("Desktop");
-    if desktop.is_dir() {
-        desktop
-    } else {
-        home
+pub fn desktop_dir() -> windows::core::Result<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+        let value = p.to_string();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0.cast()));
+        Ok(PathBuf::from(value?))
     }
 }
 
