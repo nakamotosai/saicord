@@ -1,6 +1,11 @@
 //! WGC 裁切、反压、H.264 编码和系统声音。
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows_capture::d3d11::StagingTexture;
 use windows_capture::encoder::{VideoBufferPool, VideoEncoderError};
 use windows_capture::monitor::Monitor;
@@ -36,6 +41,9 @@ pub struct Recorder {
     pub work_file: String,
     crop: (u32, u32, u32, u32),
     staging: Option<StagingTexture>,
+    gpu: bool,
+    timing: CaptureTiming,
+    compositor: Option<Composition>,
     pool: VideoBufferPool,
     started: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
@@ -92,6 +100,128 @@ pub fn bitrate(w: u32, h: u32, fps: u32) -> u32 {
     (base * scale / 10).min(48_000_000) as u32
 }
 
+// 全局 DWM 计数只用于诊断，不读取任何窗口标题或画面，不等于本进程引起的掉帧。
+struct Composition {
+    refresh: u64,
+    submitted: u64,
+    late: u64,
+    missed: u64,
+    dropped: u64,
+}
+impl Composition {
+    fn sample() -> Option<Self> {
+        use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+        let mut t = DWM_TIMING_INFO {
+            cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            DwmGetCompositionTimingInfo(Default::default(), &mut t).ok()?;
+        }
+        Some(Self {
+            refresh: t.cRefresh,
+            submitted: t.cFrameSubmitted,
+            late: t.cFramesLate,
+            missed: t.cFramesMissed,
+            dropped: t.cFramesDropped,
+        })
+    }
+    fn report(&self) -> Option<String> {
+        let now = Self::sample()?;
+        Some(format!(
+            "DWM global refresh={} submitted={} late={} missed={} dropped={}",
+            now.refresh.checked_sub(self.refresh)?,
+            now.submitted.checked_sub(self.submitted)?,
+            now.late.checked_sub(self.late)?,
+            now.missed.checked_sub(self.missed)?,
+            now.dropped.checked_sub(self.dropped)?
+        ))
+    }
+}
+
+#[derive(Default)]
+struct CaptureTiming {
+    frames: u64,
+    total_us: u64,
+    peak_us: u64,
+    over4: u64,
+    over8: u64,
+    over16: u64,
+}
+impl CaptureTiming {
+    fn observe(&mut self, start: std::time::Instant) {
+        let us = start.elapsed().as_micros() as u64;
+        self.frames += 1;
+        self.total_us += us;
+        self.peak_us = self.peak_us.max(us);
+        self.over4 += u64::from(us > 4_000);
+        self.over8 += u64::from(us > 8_000);
+        self.over16 += u64::from(us > 16_000);
+    }
+    fn report(&self, gpu: bool) -> String {
+        format!(
+            "capture GPU={gpu} count={} avg={:.3}ms peak={:.3}ms >4/8/16ms={}/{}/{}",
+            self.frames,
+            self.total_us as f64 / self.frames.max(1) as f64 / 1000.,
+            self.peak_us as f64 / 1000.,
+            self.over4,
+            self.over8,
+            self.over16
+        )
+    }
+}
+// WGC 只交给我们一帧。复制到自有 GPU 纹理然后立即归还；避免回调
+// 等待 Map、跨总线读回、逐行反转以及再次复制进编码器输入缓冲。
+fn crop_gpu(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    src: &ID3D11Texture2D,
+    crop: (u32, u32, u32, u32),
+) -> Result<ID3D11Texture2D, RecError> {
+    let (left, top, right, bottom) = crop;
+    let mut d = D3D11_TEXTURE2D_DESC::default();
+    unsafe {
+        src.GetDesc(&mut d);
+    }
+    if left >= right
+        || top >= bottom
+        || right > d.Width
+        || bottom > d.Height
+        || d.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+        || d.SampleDesc.Count != 1
+    {
+        return Err("源纹理不匹配，重新框选".into());
+    }
+    let dst_desc = D3D11_TEXTURE2D_DESC {
+        Width: right - left,
+        Height: bottom - top,
+        Format: d.Format,
+        MipLevels: 1,
+        ArraySize: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        ..Default::default()
+    };
+    let mut out = None;
+    unsafe {
+        device.CreateTexture2D(&dst_desc, None, Some(&mut out))?;
+    }
+    let out = out.ok_or("无法创建裁切纹理")?;
+    let rect = D3D11_BOX {
+        left,
+        top,
+        right,
+        bottom,
+        front: 0,
+        back: 1,
+    };
+    unsafe {
+        context.CopySubresourceRegion(&out, 0, 0, 0, 0, src, 0, Some(&rect));
+    }
+    Ok(out)
+}
+
 impl GraphicsCaptureApiHandler for Recorder {
     type Flags = Flags;
     type Error = RecError;
@@ -103,19 +233,52 @@ impl GraphicsCaptureApiHandler for Recorder {
 
         let bitrate = bitrate(w, h, ctx.flags.fps);
         let t_enc = std::time::Instant::now();
-        let work_file = crate::output::work_path(&ctx.flags.out);
+        let mut work_file = crate::output::work_path(&ctx.flags.out);
         if ctx.flags.audio.is_some_and(|spec| spec != (48_000, 2)) {
             return Err("音轨格式不匹配".into());
         }
-        let encoder = VideoEncoder::new(
-            w,
-            h,
-            ctx.flags.fps,
-            bitrate,
-            ctx.flags.audio.is_some(),
-            ctx.flags.hw,
-            &work_file,
-        )?;
+        let open_cpu = |path: &str| {
+            VideoEncoder::new(
+                w,
+                h,
+                ctx.flags.fps,
+                bitrate,
+                ctx.flags.audio.is_some(),
+                ctx.flags.hw,
+                path,
+            )
+        };
+        let (encoder, gpu) = if ctx.flags.hw {
+            match VideoEncoder::new_gpu(
+                w,
+                h,
+                ctx.flags.fps,
+                bitrate,
+                ctx.flags.audio.is_some(),
+                &work_file,
+                ctx.device.clone(),
+            ) {
+                Ok(enc) => (enc, true),
+                Err(err @ VideoEncoderError::UnsupportedProfile(_)) => {
+                    crate::log(&format!("D3D11 不可用，回退原采集路径：{err}"));
+                    work_file = crate::output::work_path(&ctx.flags.out);
+                    (open_cpu(&work_file)?, false)
+                }
+                Err(VideoEncoderError::WindowsError(ref err))
+                    if matches!(
+                        err.code().0 as u32,
+                        0xC00D36B4 | 0xC00D5212 | 0x80004002 | 0x80070057 | 0xC00D6D60 | 0xC00D715F
+                    ) =>
+                {
+                    crate::log(&format!("D3D11 初始化不支持，回退原采集路径：{err}"));
+                    work_file = crate::output::work_path(&ctx.flags.out);
+                    (open_cpu(&work_file)?, false)
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            (open_cpu(&work_file)?, false)
+        };
         crate::log(&format!(
             "encoder init: {:.0}ms",
             t_enc.elapsed().as_secs_f64() * 1000.0
@@ -126,6 +289,9 @@ impl GraphicsCaptureApiHandler for Recorder {
             work_file,
             crop: ctx.flags.crop,
             staging: None,
+            gpu,
+            timing: CaptureTiming::default(),
+            compositor: Composition::sample(),
             pool: VideoBufferPool::default(),
             skipped: 0,
             backpressure: 0,
@@ -155,26 +321,38 @@ impl GraphicsCaptureApiHandler for Recorder {
             self.backpressure += 1;
             return Ok(());
         };
-        let (x0, y0, x1, y1) = self.crop;
-        let mut fb = frame.buffer_crop_cached(x0, y0, x1, y1, Some(&mut self.staging))?;
-        let w = fb.width() as usize;
-        let h = fb.height() as usize;
-        let pitch = fb.row_pitch() as usize;
-        let raw = fb.as_raw_buffer();
+        let ready = std::time::Instant::now();
+        if self.gpu {
+            let texture = crop_gpu(
+                frame.device(),
+                frame.device_context(),
+                frame.as_raw_texture(),
+                self.crop,
+            )?;
+            enc.send_texture(lease, texture, ts)?;
+        } else {
+            let (x0, y0, x1, y1) = self.crop;
+            let mut fb = frame.buffer_crop_cached(x0, y0, x1, y1, Some(&mut self.staging))?;
+            let w = fb.width() as usize;
+            let h = fb.height() as usize;
+            let pitch = fb.row_pitch() as usize;
+            let raw = fb.as_raw_buffer();
 
-        let need = w * h * 4;
-        if lease.bytes.len() != need {
-            lease.bytes.resize(need, 0);
-        }
-        // Media Foundation 的 buffer 路径要 bottom-up：顺便在这里翻转。
-        for y in 0..h {
-            let src = y * pitch;
-            let dst = (h - 1 - y) * w * 4;
-            lease.bytes[dst..dst + w * 4].copy_from_slice(&raw[src..src + w * 4]);
-        }
+            let need = w * h * 4;
+            if lease.bytes.len() != need {
+                lease.bytes.resize(need, 0);
+            }
+            // Media Foundation 的 buffer 路径要 bottom-up：顺便在这里翻转。
+            for y in 0..h {
+                let src = y * pitch;
+                let dst = (h - 1 - y) * w * 4;
+                lease.bytes[dst..dst + w * 4].copy_from_slice(&raw[src..src + w * 4]);
+            }
 
-        drop(fb);
-        enc.send_pooled_frame(lease, ts)?;
+            drop(fb);
+            enc.send_pooled_frame(lease, ts)?;
+        }
+        self.timing.observe(ready);
         self.frames.fetch_add(1, Ordering::Relaxed);
         self.started.store(true, Ordering::Release);
         Ok(())
@@ -282,6 +460,10 @@ pub fn finish(
     let stop = ctl.stop().map_err(|e| e.to_string());
     let (work, encoder, dropped, target) = {
         let mut rec = cb.lock();
+        crate::log(&rec.timing.report(rec.gpu));
+        if let Some(note) = rec.compositor.as_ref().and_then(Composition::report) {
+            crate::log(&note);
+        }
         crate::log(&format!(
             "送帧={} 节流={} 反压={}",
             frames.load(Ordering::Relaxed),
@@ -424,5 +606,150 @@ mod performance {
                 println!("{w}x{h} target={fps} consumer={consumer} virtual={SECS}s old_sent={old_accepted} old_peak={old_peak} new_sent={sent} new_peak={peak} cadence_skip={skipped} pressure_drop={full} payload_bytes={payload} simulation_us={}",start.elapsed().as_micros());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ_WRITE, D3D11_SUBRESOURCE_DATA,
+    };
+    #[test]
+    #[ignore = "Synthetic D3D11 texture only; no screen capture, no audio device"]
+    fn synthetic_gpu_crop() -> Result<(), RecError> {
+        let gpu = std::env::var("SAICORD_TEST_UPLOAD").as_deref() != Ok("cpu");
+        let large = std::env::var("SAICORD_TEST_LARGE").as_deref() == Ok("yes");
+        let (sw, sh, w, h) = if large {
+            (3840, 2160, 2324, 1506)
+        } else {
+            (960, 540, 640, 360)
+        };
+        let frames: u32 = if large { 120 } else { 30 };
+        let fps = if large { 120 } else { 30 };
+        let (device, ctx) = windows_capture::d3d11::create_d3d_device()?;
+        let mut source = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: sw,
+            Height: sh,
+            ArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (sw * sh * 4) as usize];
+        for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+            let x = i as u32 % sw;
+            let y = i as u32 / sw;
+            px.copy_from_slice(&[
+                (x * 255 / sw) as u8,
+                (y * 255 / sh) as u8,
+                (((x / 32 + y / 32) % 2) * 120) as u8,
+                255,
+            ]);
+        }
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: sw * 4,
+            SysMemSlicePitch: 0,
+        };
+        unsafe {
+            device.CreateTexture2D(&desc, Some(&data), Some(&mut source))?;
+        }
+        drop(pixels);
+        let source = source.unwrap();
+        let crop = (96, 96, 96 + w, 96 + h);
+        let area = D3D11_BOX {
+            left: crop.0,
+            top: crop.1,
+            right: crop.2,
+            bottom: crop.3,
+            front: 0,
+            back: 1,
+        };
+        let code = D3D11_BOX {
+            left: crop.0,
+            top: crop.3 - 16,
+            right: crop.0 + 256,
+            bottom: crop.3,
+            front: 0,
+            back: 1,
+        };
+        let work = crate::output::work_path(std::env::temp_dir().join("saicord-dxgi.mp4").to_str().unwrap());
+        let audio = std::env::var("SAICORD_TEST_SOUND").as_deref() == Ok("yes");
+        let mut enc = if gpu {
+            VideoEncoder::new_gpu(w, h, fps, bitrate(w, h, fps), audio, &work, device.clone())?
+        } else {
+            VideoEncoder::new(w, h, fps, bitrate(w, h, fps), audio, true, &work)?
+        };
+        let cpu = if gpu {
+            None
+        } else {
+            Some(StagingTexture::new(&device, w, h, desc.Format)?)
+        };
+        let pool = VideoBufferPool::default();
+        let mut timing = CaptureTiming::default();
+        let mut pts = Vec::new();
+        let mut marker = vec![0u8; 256 * 16 * 4];
+        let compositor = Composition::sample();
+        let t = Instant::now();
+        for n in 0..frames {
+            let ts = i64::from(n) * 10_000_000 / i64::from(fps);
+            enc.observe(ts);
+            for (j, p) in marker.chunks_exact_mut(4).enumerate() {
+                p.fill(if (n >> (j % 256 / 16)) & 1 != 0 { 255 } else { 0 });
+                p[3] = 255;
+            }
+            unsafe {
+                ctx.UpdateSubresource(&source, 0, Some(&code), marker.as_ptr().cast(), 256 * 4, 0);
+            }
+            if let Some(mut lease) = pool.try_acquire() {
+                let start = Instant::now();
+                if let Some(stage) = &cpu {
+                    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                    unsafe {
+                        ctx.CopySubresourceRegion(stage.texture(), 0, 0, 0, 0, &source, 0, Some(&area));
+                        ctx.Map(stage.texture(), 0, D3D11_MAP_READ_WRITE, 0, Some(&mut map))?;
+                        let raw =
+                            std::slice::from_raw_parts(map.pData.cast::<u8>(), (map.RowPitch * h) as usize);
+                        lease.bytes.resize((w * h * 4) as usize, 0);
+                        for y in 0..h {
+                            let src = (y * map.RowPitch) as usize;
+                            let dst = ((h - y - 1) * w * 4) as usize;
+                            lease.bytes[dst..dst + w as usize * 4]
+                                .copy_from_slice(&raw[src..src + w as usize * 4]);
+                        }
+                        ctx.Unmap(stage.texture(), 0);
+                    }
+                    enc.send_pooled_frame(lease, ts)?;
+                } else {
+                    let texture = crop_gpu(&device, &ctx, &source, crop)?;
+                    enc.send_texture(lease, texture, ts)?;
+                }
+                timing.observe(start);
+                pts.push(n);
+            }
+            if audio {
+                enc.send_audio_buffer(&vec![0; (48000 / fps * 4) as usize])?;
+            }
+            let target = Duration::from_nanos(u64::from(n + 1) * 1_000_000_000 / u64::from(fps));
+            std::thread::sleep(target.saturating_sub(t.elapsed()));
+        }
+        if let Some(note) = compositor.as_ref().and_then(Composition::report) {
+            println!("{note}");
+        }
+        enc.finish(None)?;
+        println!("{} wall={:.3}s", timing.report(gpu), t.elapsed().as_secs_f64());
+        println!("input={pts:?}");
+        assert!(!pts.is_empty() && std::fs::metadata(&work)?.len() > 0);
+        println!("mp4={work}");
+        if std::env::var("SAICORD_TEST_KEEP_GPU").as_deref() != Ok("yes") {
+            std::fs::remove_file(&work)?;
+        }
+        Ok(())
     }
 }

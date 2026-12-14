@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ_WRITE,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ_WRITE,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
@@ -177,17 +177,20 @@ pub fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), Error>
     let mut feature_level = D3D_FEATURE_LEVEL::default();
     let mut d3d_device_context = None;
     unsafe {
-        D3D11CreateDevice(
+        let mut create = |flags| D3D11CreateDevice(
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            flags,
             Some(&feature_flags),
             D3D11_SDK_VERSION,
             Some(&mut d3d_device),
             Some(&mut feature_level),
             Some(&mut d3d_device_context),
-        )?;
+        );
+        // Ask for a video-capable device for MF. Keep older capture adapters usable.
+        create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+            .or_else(|_| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
     };
 
     if feature_level.0 < D3D_FEATURE_LEVEL_11_0.0 {

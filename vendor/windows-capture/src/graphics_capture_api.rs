@@ -175,8 +175,11 @@ impl GraphicsCaptureApi {
 
         let pixel_format = DirectXPixelFormat(color_format as i32);
 
+        // Allow one frame to be in the short crop/submit callback while the
+        // compositor supplies the next. Keep the same bound on resize.
+        const FRAME_BUFFERS: i32 = 2;
         // Create frame pool
-        let frame_pool = Direct3D11CaptureFramePool::Create(&direct3d_device, pixel_format, 1, item.Size()?)?;
+        let frame_pool = Direct3D11CaptureFramePool::Create(&direct3d_device, pixel_format, FRAME_BUFFERS, item.Size()?)?;
         let frame_pool = Arc::new(frame_pool);
 
         // Create capture session
@@ -252,7 +255,7 @@ impl GraphicsCaptureApi {
                     drop(frame);
 
                     let direct3d_device_recreate = &direct3d_device_recreate;
-                    frame_pool_recreate.Recreate(&direct3d_device_recreate.0, pixel_format, 1, frame_content_size)?;
+                    frame_pool_recreate.Recreate(&direct3d_device_recreate.0, pixel_format, FRAME_BUFFERS, frame_content_size)?;
 
                     last_size.0.store(frame_content_size.Width, atomic::Ordering::Relaxed);
                     last_size.1.store(frame_content_size.Height, atomic::Ordering::Relaxed);

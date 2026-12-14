@@ -4,6 +4,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use windows::core::{Interface, HSTRING};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows_capture::encoder::{VideoBuffer, VideoEncoderError as Error};
@@ -21,7 +24,7 @@ struct Format {
     hardware: bool,
 }
 enum Packet {
-    Video(VideoBuffer, i64),
+    Video(VideoBuffer, Option<ID3D11Texture2D>, i64),
     Audio(Vec<u8>),
     End(i64),
 }
@@ -45,6 +48,42 @@ impl Encoder {
         hardware: bool,
         path: &str,
     ) -> Result<Self, Error> {
+        Self::open(w, h, fps, bitrate, audio, hardware, path, None)
+    }
+    pub fn new_gpu(
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        audio: bool,
+        path: &str,
+        device: ID3D11Device,
+    ) -> Result<Self, Error> {
+        unsafe {
+            if device.GetCreationFlags() & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 as u32 == 0 {
+                return Err(Error::UnsupportedProfile(
+                    "采集设备不支持 D3D11 视频".into(),
+                ));
+            }
+            // WGC 回调与媒体处理器共用 immediate context，必须开启 D3D11 的线程保护。
+            let lock = device.GetImmediateContext()?.cast::<ID3D11Multithread>()?;
+            let _ = lock.SetMultithreadProtected(true);
+            if !lock.GetMultithreadProtected().as_bool() {
+                return Err(Error::UnsupportedProfile("D3D11 多线程保护未启用".into()));
+            }
+        }
+        Self::open(w, h, fps, bitrate, audio, true, path, Some(device))
+    }
+    fn open(
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate: u32,
+        audio: bool,
+        hardware: bool,
+        path: &str,
+        device: Option<ID3D11Device>,
+    ) -> Result<Self, Error> {
         if w == 0 || h == 0 || fps == 0 || w.checked_mul(h).and_then(|x| x.checked_mul(4)).is_none()
         {
             return Err(Error::UnsupportedProfile("无效的编码尺寸或帧率".into()));
@@ -67,7 +106,7 @@ impl Encoder {
                 let mut created = false;
                 let mut build = || -> Result<(Runtime, Writer), Error> {
                     let rt = Runtime::new()?;
-                    let wr = unsafe { Writer::open(format, &path, &mut created) }?;
+                    let wr = unsafe { Writer::open(format, &path, &mut created, device.as_ref()) }?;
                     Ok((rt, wr))
                 };
                 let (_rt, wr) = match build() {
@@ -124,7 +163,18 @@ impl Encoder {
         self.first_wall.get_or_insert_with(Instant::now);
         let start = *self.first.get_or_insert(ts);
         self.observe(ts);
-        self.submit(Packet::Video(frame, ts.saturating_sub(start)))
+        self.submit(Packet::Video(frame, None, ts.saturating_sub(start)))
+    }
+    pub fn send_texture(
+        &mut self,
+        slot: VideoBuffer,
+        tex: ID3D11Texture2D,
+        ts: i64,
+    ) -> Result<(), Error> {
+        self.first_wall.get_or_insert_with(Instant::now);
+        let start = *self.first.get_or_insert(ts);
+        self.observe(ts);
+        self.submit(Packet::Video(slot, Some(tex), ts.saturating_sub(start)))
     }
     pub fn send_audio_buffer(&self, pcm: &[u8]) -> Result<(), Error> {
         if pcm.is_empty() || pcm.len() % BLOCK != 0 {
@@ -254,11 +304,26 @@ unsafe fn make_sample(bytes: &[u8], start: i64) -> windows::core::Result<IMFSamp
     sample.SetSampleTime(start)?;
     Ok(sample)
 }
+unsafe fn gpu_sample(
+    tex: &ID3D11Texture2D,
+    ts: i64,
+    size: u32,
+) -> windows::core::Result<IMFSample> {
+    // 只把自有裁切纹理交给 MF，绝不延长 WGC 的原始帧租期。
+    let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)?;
+    buf.SetCurrentLength(size)?;
+    let sample = MFCreateSample()?;
+    sample.AddBuffer(&buf)?;
+    sample.SetSampleTime(ts)?;
+    Ok(sample)
+}
+
 struct Writer {
     writer: IMFSinkWriter,
     video: u32,
     audio: Option<u32>,
     frame_bytes: u32,
+    _manager: Option<IMFDXGIDeviceManager>,
 }
 fn sound_ticks(frames: u64) -> i64 {
     (u128::from(frames) * TICKS as u128 / u128::from(RATE)) as i64
@@ -267,7 +332,12 @@ fn duration(start: i64, next: i64) -> i64 {
     next.saturating_sub(start).max(1)
 }
 impl Writer {
-    unsafe fn open(fmt: Format, path: &std::path::Path, created: &mut bool) -> Result<Self, Error> {
+    unsafe fn open(
+        fmt: Format,
+        path: &std::path::Path,
+        created: &mut bool,
+        device: Option<&ID3D11Device>,
+    ) -> Result<Self, Error> {
         let url = HSTRING::from(path.as_os_str());
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 4)?;
@@ -281,6 +351,16 @@ impl Writer {
         // 堵住唯一的写线程，连停止包都无法消费。下方单独限制 MF 队列。
         attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+        let mut manager = None;
+        if let Some(device) = device {
+            let mut token = 0;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let dxgi = manager
+                .as_ref()
+                .ok_or_else(|| Error::UnsupportedProfile("DXGI 设备管理器初始化失败".into()))?;
+            dxgi.ResetDevice(device, token)?;
+            attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, dxgi)?;
+        }
         let stream = MFCreateFile(
             MF_ACCESSMODE_WRITE,
             MF_OPENMODE_FAIL_IF_EXIST,
@@ -297,8 +377,13 @@ impl Writer {
         } else {
             None
         };
+        let raw = video(fmt, true)?;
+        if device.is_some() {
+            raw.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_ARGB32)?;
+            raw.SetUINT32(&MF_MT_DEFAULT_STRIDE, fmt.w * 4)?;
+        }
         writer
-            .SetInputMediaType(vi, &video(fmt, true)?, None)
+            .SetInputMediaType(vi, &raw, None)
             .inspect_err(|e| crate::log(&format!("video input: {e}")))?;
         if let Some(a) = ai {
             writer.SetInputMediaType(a, &audio(true)?, None)?;
@@ -309,6 +394,8 @@ impl Writer {
         let ex = writer.cast::<IMFSinkWriterEx>()?;
         let mut frc_disabled = false;
         let mut hardware_seen = false;
+        let mut gpu_processor = false;
+        let mut gpu_encoder = false;
         for index in 0..8 {
             let mut cat = windows::core::GUID::default();
             let mut transform = None;
@@ -323,7 +410,11 @@ impl Writer {
                     let a = t.GetAttributes()?;
                     a.SetUINT32(&MF_XVP_DISABLE_FRC, 1)?;
                     frc_disabled = true;
+                    gpu_processor = a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or_default() != 0;
                 } else if cat == MFT_CATEGORY_VIDEO_ENCODER {
+                    gpu_encoder = t
+                        .GetAttributes()
+                        .is_ok_and(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or_default() != 0);
                     hardware_seen = t
                         .GetAttributes()
                         .is_ok_and(|a| a.GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute).is_ok());
@@ -338,15 +429,32 @@ impl Writer {
             "auto/unconfirmed"
         };
         crate::log(&format!(
-            "MF sink: {backend}, target={} fps, bitrate={}, FRC-disabled={frc_disabled}",
-            fmt.fps, fmt.bitrate
+            "MF sink: {backend}, target={} fps, bitrate={}, XVP-FRC={}",
+            fmt.fps,
+            fmt.bitrate,
+            if frc_disabled {
+                "disabled"
+            } else {
+                "not-applicable"
+            }
         ));
+        if device.is_some() {
+            crate::log(&format!(
+                "D3D11 surface input, XVP-aware={gpu_processor}, MFT-aware={gpu_encoder}"
+            ));
+            if !hardware_seen || !gpu_encoder || (frc_disabled && !gpu_processor) {
+                return Err(Error::UnsupportedProfile(
+                    "未确认硬件编码或 GPU 转换支持".into(),
+                ));
+            }
+        }
         writer.BeginWriting()?;
         Ok(Self {
             writer,
             video: vi,
             audio: ai,
             frame_bytes: fmt.w * fmt.h * 4,
+            _manager: manager,
         })
     }
     fn write(&self, stream: u32, sample: IMFSample, ticks: i64) -> windows::core::Result<()> {
@@ -395,9 +503,14 @@ impl Writer {
         let mut drain_audio = false;
         while let Ok(packet) = rx.recv() {
             match packet {
-                Packet::Video(buf, ts) => {
+                Packet::Video(buf, tex, ts) => {
                     let ts = last.as_ref().map_or(ts, |(_, prev)| ts.max(prev + 1));
-                    let sample = unsafe { make_sample(&buf.bytes, ts) }?;
+                    let sample = unsafe {
+                        match tex {
+                            Some(texture) => gpu_sample(&texture, ts, self.frame_bytes),
+                            None => make_sample(&buf.bytes, ts),
+                        }
+                    }?;
                     drop(buf);
                     if let Some((prev, t0)) = last.replace((sample, ts)) {
                         let d = duration(t0, ts);

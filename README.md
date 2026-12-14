@@ -95,6 +95,7 @@ cargo build --release
 ## 排障
 
 - **起录那一下弹「启动录制失败」**:日志在 `%LOCALAPPDATA%\saicord\saicord.log`。saicord 优先用 GPU 硬件编码(Media Foundation),遇到不支持的编码配置时会**尝试软件编码**，计时条标明「软编」。磁盘、选区等问题不重试。
+- 从 0.6.4 起优先将 GPU 上的选区纹理直接交给支持 D3D11 的硬件编码器，避免在采集回调同步回读、逐行翻转。结束日志 capture GPU=true 表示使用直交；false 表示本次走兼容路径。硬编本身不等于直交。日志的耗时只覆盖裁切和交给写线程，DWM 是全桌面汇总，均不能单独证明操作是否流畅。不会调整现有帧率与码率。
 - `--no-hw` 直接强制软件编码(硬件编码在这台机器上不可用时用):`saicord.exe --no-hw`。
 - 日志中的硬件许可不代表硬件一定启用。MF sink 中 software-only 表示强制软件模式，hardware 表示读到硬件标识，auto/unconfirmed 表示无法从系统确认。部分高分辨率 120 fps 模式需要 H.264 Level 6 支持。
 - 想恢复硬件编码:日志里出现 `0xC00D6D60` / `0xC00D715F` 时说明本机 MF 的硬件编码被系统的 GRL 拦住了。把 `C:\Windows\WinSxS\amd64_microsoft-windows-mfgrl_*\Active.GRL` 与 `Pending.GRL` 复制到 `%ProgramData%\Microsoft\MF\`(需管理员,立即生效),再重启 saicord。
@@ -116,7 +117,7 @@ cargo build --release
 
 ## English
 
-New profiles default to 60 fps; existing settings are preserved. Capture skips frames before GPU readback when both video slots are busy. Saving is asynchronous. Non-empty partial files remain available after errors and existing recordings are never overwritten.
+New profiles default to 60 fps; existing settings are preserved. On supported devices, cropped D3D11 textures are passed directly to Media Foundation without a CPU readback. Unsupported configurations retain the compatibility path. Capture skips frames before copying when both video slots are busy. Saving is asynchronous. Non-empty partial files remain available after errors and existing recordings are never overwritten.
 
 Minimal region screen recorder for Windows. Drag a rectangle, press start, press F9, get an MP4 with system audio on your Desktop. Built in Rust on Windows Graphics Capture + Media Foundation — no Electron, no ffmpeg, no editor UI.
 
@@ -131,6 +132,10 @@ cargo test --release
 cargo build --release
 python tests/verify_pacing.py target/release/saicord.exe
 ```
+
+另有一项需在 GPU 空闲且驱动支持 D3D11 硬编时单独运行的对照测试。先执行 cargo test --release，再将下方最后一个参数替换为本次生成的测试二进制（target/release/deps 下，非正式版）。默认用 640×360；可加 --large 用 4K 合成源裁出 2324×1506、120 fps、1 秒。用 --mode cpu 对比旧回读路径，仍允许硬编。检查帧号、方向、时间戳和音轨；吞吐只代表这条合成链，非整桌面实测。
+
+    python tests/verify_gpu.py --mode gpu target/release/deps/saicord-<hash>.exe
 
 ## 许可
 

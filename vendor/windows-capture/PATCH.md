@@ -3,6 +3,12 @@
 这个目录是 <https://crates.io/crates/windows-capture> **2.0.1** 的本地维护版,
 由 `Cargo.toml` 的 `[patch.crates-io]` 挂上。
 
+## v0.6.4 增量
+
+- d3d11.rs：优先请求带 VIDEO_SUPPORT 的设备，不支持则保留原 BGRA 设备路径。
+- graphics_capture_api.rs：WGC 创建和尺寸重建都使用两个缓冲区，避免短暂的帧租用独占唯一缓冲区。代价是每个会话多一个全屏 GPU 缓冲区。
+- src/rec.rs 和 src/sink.rs 位于主工程；升级依赖时需保留上述两项并重新跑合成纹理硬编与软件兼容回归。不要把采集帧本身长期交给编码线程。
+
 ## v0.6.2 增量（旧补丁不包含以下修改）
 
 - encoder.rs：两槽 BGRA 租约，视频/音频同步队列分别上限 2 帧 / 256 包，非阻塞入队；关闭发送端触发 EOS，异步错误保留到 finish。普通 send 方法也可能返回 QueueFull，不要在采集回调等待。
