@@ -5,10 +5,8 @@ use windows_capture::d3d11::StagingTexture;
 use windows_capture::encoder::{VideoBufferPool, VideoEncoderError};
 use windows_capture::monitor::Monitor;
 
+use crate::sink::Encoder as VideoEncoder;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
-use windows_capture::encoder::{
-    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder, VideoSettingsSubType,
-};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::settings::{
@@ -71,8 +69,27 @@ impl Cadence {
 
 impl Recorder {
     pub fn push_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
-        self.encoder.as_mut().ok_or("音频编码器已关闭")?.send_audio_buffer(pcm, 0).map_err(|e| e.to_string())
+        self.encoder
+            .as_mut()
+            .ok_or("音频编码器已关闭")?
+            .send_audio_buffer(pcm)
+            .map_err(|e| e.to_string())
     }
+}
+
+// 生产和等码率回归都走同一计算，不能为提高跑分改变档位。
+pub fn bitrate(w: u32, h: u32, fps: u32) -> u32 {
+    let base = if u64::from(w) * u64::from(h) > 1920 * 1080 {
+        16_000_000u64
+    } else {
+        8_000_000u64
+    };
+    let scale = match fps {
+        0..=30 => 10,
+        31..=60 => 15,
+        _ => 20,
+    };
+    (base * scale / 10).min(48_000_000) as u32
 }
 
 impl GraphicsCaptureApiHandler for Recorder {
@@ -84,33 +101,25 @@ impl GraphicsCaptureApiHandler for Recorder {
         let w = x1.saturating_sub(x0).max(2);
         let h = y1.saturating_sub(y0).max(2);
 
-        // 码率分档：30fps 1080p=8M / 4K=16M；60fps 1.5 倍；120fps 2 倍
-        let base = if w * h > 1920 * 1080 { 16_000_000u64 } else { 8_000_000u64 };
-        let scale = match ctx.flags.fps {
-            0..=30 => 10,
-            31..=60 => 15,
-            _ => 20,
-        };
-        let bitrate = (base * scale / 10).min(48_000_000) as u32;
-        let video = VideoSettingsBuilder::new(w, h)
-            .sub_type(VideoSettingsSubType::H264)
-            .frame_rate(ctx.flags.fps)
-            .bitrate(bitrate)
-            .hardware_acceleration(ctx.flags.hw);
-
-        let audio = match ctx.flags.audio {
-            Some((rate, channels)) => AudioSettingsBuilder::new()
-                .sample_rate(rate)
-                .channel_count(channels as u32)
-                .bit_per_sample(16)
-                .bitrate(128_000),
-            None => AudioSettingsBuilder::new().disabled(true),
-        };
-
+        let bitrate = bitrate(w, h, ctx.flags.fps);
         let t_enc = std::time::Instant::now();
         let work_file = crate::output::work_path(&ctx.flags.out);
-        let encoder = VideoEncoder::new(video, audio, ContainerSettingsBuilder::default(), &work_file)?;
-        crate::log(&format!("encoder init: {:.0}ms", t_enc.elapsed().as_secs_f64() * 1000.0));
+        if ctx.flags.audio.is_some_and(|spec| spec != (48_000, 2)) {
+            return Err("音轨格式不匹配".into());
+        }
+        let encoder = VideoEncoder::new(
+            w,
+            h,
+            ctx.flags.fps,
+            bitrate,
+            ctx.flags.audio.is_some(),
+            ctx.flags.hw,
+            &work_file,
+        )?;
+        crate::log(&format!(
+            "encoder init: {:.0}ms",
+            t_enc.elapsed().as_secs_f64() * 1000.0
+        ));
 
         Ok(Self {
             encoder: Some(encoder),
@@ -136,6 +145,7 @@ impl GraphicsCaptureApiHandler for Recorder {
         if enc.worker_ended() {
             return Err("编码器提前退出".into());
         }
+        enc.observe(ts);
         if !self.cadence.due(ts) {
             self.skipped += 1;
             return Ok(());
@@ -260,7 +270,8 @@ pub fn finish(
     frames: Arc<AtomicU64>,
     out: String,
     interrupted: Option<&'static str>,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
+    let stopped = std::time::Instant::now();
     let has_audio = audio.is_some();
     let sound = match audio {
         Some(t) => t.join().unwrap_or_else(|_| Err("系统声音线程异常".into())),
@@ -269,7 +280,7 @@ pub fn finish(
     let cb = ctl.callback();
     let ended = ctl.is_finished();
     let stop = ctl.stop().map_err(|e| e.to_string());
-    let (work, encoder) = {
+    let (work, encoder, dropped, target) = {
         let mut rec = cb.lock();
         crate::log(&format!(
             "送帧={} 节流={} 反压={}",
@@ -277,10 +288,20 @@ pub fn finish(
             rec.skipped,
             rec.backpressure
         ));
-        (rec.work_file.clone(), rec.encoder.take())
+        (
+            rec.work_file.clone(),
+            rec.encoder.take(),
+            rec.backpressure,
+            rec.cadence.fps,
+        )
     };
-    let mux =
-        encoder.ok_or_else(|| "找不到编码器".to_owned()).and_then(|e| e.finish().map_err(|e| e.to_string()));
+    let sent = frames.load(Ordering::Relaxed);
+    let warning = encoder
+        .as_ref()
+        .and_then(|e| pressure_warning(sent, dropped, target, e.end_ticks(Some(stopped))));
+    let mux = encoder
+        .ok_or_else(|| "找不到编码器".to_owned())
+        .and_then(|e| e.finish(Some(stopped)).map_err(|e| e.to_string()));
     let state = if let Some(reason) = interrupted {
         Err(reason.into())
     } else if ended {
@@ -289,12 +310,30 @@ pub fn finish(
         Ok(())
     };
     let status = mux.and(stop).and(sound).and(state);
-    crate::output::complete(&work, &out, frames.load(Ordering::Relaxed), has_audio, status)
+    crate::output::complete(&work, &out, sent, has_audio, status).map(|path| (path, warning))
+}
+
+// 只在编码反压明显时提示。不要把静态桌面、低刷新率屏幕误报为丢帧。
+fn pressure_warning(sent: u64, dropped: u64, target: u32, ticks: i64) -> Option<String> {
+    if ticks < 10_000_000 || dropped < 5 || dropped.saturating_mul(10) < sent.saturating_add(dropped) {
+        return None;
+    }
+    let fps = sent as f64 * 10_000_000.0 / ticks as f64;
+    Some(format!("编码繁忙，实帧 {fps:.1}/{target} fps，跳过 {dropped} 帧"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warn_only_on_actual_encoder_pressure() {
+        assert_eq!(bitrate(2550, 1758, 120), 32_000_000);
+        assert!(pressure_warning(40, 1083, 120, 123_750_000)
+            .unwrap()
+            .contains("3.2/120"));
+        assert!(pressure_warning(4, 0, 120, 20_000_000).is_none());
+        assert!(pressure_warning(235, 5, 120, 20_000_000).is_none());
+    }
     #[test]
     fn cadence_preserves_time_and_user_settings() {
         for (source, target) in [(60, 30), (144, 60), (144, 120), (60, 120), (120, 60)] {

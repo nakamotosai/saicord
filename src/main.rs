@@ -4,6 +4,7 @@ mod audio;
 mod config;
 mod output;
 mod rec;
+mod sink;
 mod update;
 mod util;
 
@@ -172,11 +173,7 @@ pub fn log(msg: &str) {
 //   capture <x> <y> <w> <h> <secs> <out> [audio]  真实采集指定矩形（物理像素）
 //   info                                          显示器物理尺寸
 fn test_mode(args: &[String]) {
-    use windows_capture::encoder::{
-        AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
-        VideoSettingsSubType,
-    };
-
+    use crate::sink::Encoder as VideoEncoder;
     let mode = args.first().map(|s| s.as_str()).unwrap_or("");
     match mode {
         "info" => unsafe {
@@ -190,24 +187,23 @@ fn test_mode(args: &[String]) {
             let fps: u32 = args[3].parse().unwrap();
             let secs: u32 = args[4].parse().unwrap();
             let out = args[5].clone();
-            let n = (fps as u64) * (secs as u64);
-
-            let bitrate = if w * h > 1920 * 1080 { 16_000_000 } else { 8_000_000 };
-            let video = VideoSettingsBuilder::new(w, h)
-                .sub_type(VideoSettingsSubType::H264)
-                .frame_rate(fps)
-                .bitrate(bitrate)
-                .hardware_acceleration(!rec::software_only());
-            // 仅合成测试音，不探测也不打开任何音频设备。
+            let value = |prefix: &str| args.iter().find_map(|s| s.strip_prefix(prefix)?.parse::<u64>().ok());
+            let n = value("--ticks=").unwrap_or(u64::from(fps) * u64::from(secs));
+            let samples = value("--samples=").unwrap_or(n).min(n);
+            if n == 0 || n > 1_000_000_000 || samples == 0 || fps == 0 {
+                log("合成测试时长、时隙或帧率无效");
+                return;
+            }
+            let bitrate = if args.iter().any(|s| s == "--live-bitrate") {
+                rec::bitrate(w, h, fps)
+            } else if u64::from(w) * u64::from(h) > 1920 * 1080 {
+                16_000_000
+            } else {
+                8_000_000
+            };
             let tone = args.iter().any(|s| s == "tone");
-            let audio = AudioSettingsBuilder::new()
-                .sample_rate(48000)
-                .channel_count(2)
-                .bit_per_sample(16)
-                .bitrate(128000)
-                .disabled(!tone);
             let work = output::work_path(&out);
-            let mut enc = match VideoEncoder::new(video, audio, ContainerSettingsBuilder::default(), &work) {
+            let mut enc = match VideoEncoder::new(w, h, fps, bitrate, tone, !rec::software_only(), &work) {
                 Ok(e) => e,
                 Err(e) => {
                     log(&format!("encode: open failed {e}"));
@@ -234,7 +230,9 @@ fn test_mode(args: &[String]) {
             let mut state = Ok(());
             for i in 0..n {
                 let ts = (i as i64) * 10_000_000 / fps as i64;
-                if let Some(mut lease) = pool.try_acquire() {
+                enc.observe(ts);
+                let due = i == 0 || (i - 1) * samples / n != i * samples / n;
+                if let Some(mut lease) = due.then(|| pool.try_acquire()).flatten() {
                     let buf = &mut lease.bytes;
                     buf.clone_from(&bg);
                     let bx = ((i * 7) % w.max(1) as u64) as u32;
@@ -276,7 +274,7 @@ fn test_mode(args: &[String]) {
                         pcm.extend(v.to_le_bytes());
                         pcm.extend(v.to_le_bytes());
                     }
-                    if let Err(e) = enc.send_audio_buffer(&pcm, 0) {
+                    if let Err(e) = enc.send_audio_buffer(&pcm) {
                         state = Err(e.to_string());
                         break;
                     }
@@ -287,7 +285,7 @@ fn test_mode(args: &[String]) {
                     std::thread::sleep(target - el);
                 }
             }
-            let mux = enc.finish().map_err(|e| e.to_string());
+            let mux = enc.finish(None).map_err(|e| e.to_string());
             if let Err(e) = output::complete(&work, &out, count, tone, state.and(mux)) {
                 log(&format!("encode failed: {e}"));
                 return;
@@ -1673,12 +1671,12 @@ unsafe fn finish_record(interruption: Option<&'static str>) {
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
         let com = CoInitializeEx(None, COINIT_MULTITHREADED);
         let result = match (ctl, out) {
-            (Some(ctl), Some(out)) => rec::finish(ctl, sound, frames, out, interruption).map(|path| {
+            (Some(ctl), Some(out)) => rec::finish(ctl, sound, frames, out, interruption).map(|(path, warning)| {
                 let name = std::path::Path::new(&path).file_name().unwrap_or_default().to_string_lossy();
-                if silent {
-                    format!("已保存（系统声不可用）：{name}")
-                } else {
-                    format!("已保存到桌面：{name}")
+                let saved = if silent { "已保存（系统声不可用）" } else { "已保存到桌面" };
+                match warning {
+                    Some(note) => format!("{saved}，{note}"),
+                    None => format!("{saved}：{name}"),
                 }
             }),
             _ => Err("录制会话不完整".into()),

@@ -1,6 +1,6 @@
 [package]
 name = "saicord"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 description = "极简区域录屏：框选 → 开始 → 自动出片到桌面"
 license = "MIT"
@@ -21,6 +21,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
@@ -29,10 +30,8 @@ windows = { version = "0.62", features = [
 windows-capture = "2.0.1"
 parking_lot = "0.12"
 
-# 本地补丁:上游 windows-capture 2.0.1 把硬件编码写死成 true,机器上硬件 MFT
-# 被系统拒绝(GRL 缺失/被吊销等)时起录直接失败且无退路。补丁给
-# VideoSettingsBuilder 加了 hardware_acceleration(bool),让 saicord 自动降级软件编码。
-# 见 vendor/windows-capture/PATCH.md(升级上游时怎么重打)。
+# WGC 复用裁切纹理及像素缓冲池；H.264 计时与封装由 src/sink.rs 管理。
+# 升级上游时需保留 vendor/windows-capture/PATCH.md 中对应的采集补丁。
 [patch.crates-io]
 windows-capture = { path = "vendor/windows-capture" }
 

@@ -17,7 +17,7 @@ Esc / 右键 = 取消框选，回托盘。
 
 ## 为什么又一个录屏工具
 
-因为现成的太重。同类 Electron 方案常驻 6 个进程、674 MB 内存；saicord 是单个 500 KB 的可执行文件、单进程：框选时 48 MB（那 31.6 MB 是 4K 遮罩位图，选完立即释放），待机 18 MB，录制中 117 MB（4K 全屏采集池 + 硬件编码器）。功能砍到只剩一条链路：**抓屏 → 编码 → 落盘**。
+saicord 是一个 Rust 原生的单进程工具。只保留一条链路：**抓屏 → 编码 → 落盘**。实际资源占用受选区大小、帧率、编码器和机器负载影响。
 
 ## 功能
 
@@ -67,7 +67,7 @@ stop_hotkey  = F9
 | 环节 | 实现 |
 |---|---|
 | 抓屏 | Windows Graphics Capture（D3D11 侧 `CopySubresourceRegion` 裁切，只回读选区） |
-| 编码 | Media Foundation 硬件 H.264 + AAC，MP4 封装 |
+| 编码 | Media Foundation Sink Writer；H.264 可变帧率 + 可选 AAC，MP4 封装 |
 | 音频 | WASAPI loopback 采默认播放设备，共享音频引擎转换成 48 kHz 双声道 PCM16 |
 | 选区遮罩 | 分层窗口 + per-pixel alpha（`UpdateLayeredWindow`） |
 | 界面 | 原生 Win32，无 GUI 框架 |
@@ -86,6 +86,8 @@ cargo build --release
 ## 录制与保存
 
 - 先按时间戳节流，再申请两个可复用的像素缓冲槽之一。编码跟不上时跳过新帧，保留原时间轴，不累积历史画面。两个槽只限制待处理像素数据，并非整个进程的内存上限。
+- 采用可变帧率（VFR）：按实帧时间戳和持续时间写入，禁用视频处理器自动补帧，帧率档位与原码率策略不变。编码过慢时会丢失部分画面，不能靠封装补回来。若丢帧明显，保存通知会报告实帧速率和跳帧数。
+- 有声录屏中若画面长时间静止，为让音视频持续交错写入，平时每半秒续写一张静帧，音频积压时暂增至每秒最多五张。日志单列静帧，不计入真实送帧数。
 - F9 后后台封装并检查轨道、时长，再改名为正式文件。在录制和保存期间不能重复开始；退出会等封装完成。选区外放不下计时条时用停止快捷键或托盘菜单。
 - 同名已有文件不会被覆盖。遇到磁盘写入、采集、音频或校验错误时，非空的 `*.partial.mp4` 留在目标目录，未封装完成的文件不保证能播放。先复制临时文件再尝试修复。
 - 系统声音始终是电脑播放声，不包含麦克风。若启录前无法打开设备，保存提示会标记为无系统声。
@@ -94,6 +96,7 @@ cargo build --release
 
 - **起录那一下弹「启动录制失败」**:日志在 `%LOCALAPPDATA%\saicord\saicord.log`。saicord 优先用 GPU 硬件编码(Media Foundation),遇到不支持的编码配置时会**尝试软件编码**，计时条标明「软编」。磁盘、选区等问题不重试。
 - `--no-hw` 直接强制软件编码(硬件编码在这台机器上不可用时用):`saicord.exe --no-hw`。
+- 日志中的硬件许可不代表硬件一定启用。MF sink 中 software-only 表示强制软件模式，hardware 表示读到硬件标识，auto/unconfirmed 表示无法从系统确认。部分高分辨率 120 fps 模式需要 H.264 Level 6 支持。
 - 想恢复硬件编码:日志里出现 `0xC00D6D60` / `0xC00D715F` 时说明本机 MF 的硬件编码被系统的 GRL 拦住了。把 `C:\Windows\WinSxS\amd64_microsoft-windows-mfgrl_*\Active.GRL` 与 `Pending.GRL` 复制到 `%ProgramData%\Microsoft\MF\`(需管理员,立即生效),再重启 saicord。
 - `vendor/windows-capture/`:上游 2.0.1 的本地补丁(给编码器加软件编码开关),原因与升级重打步骤见 `vendor/windows-capture/PATCH.md`。
 
@@ -117,6 +120,18 @@ New profiles default to 60 fps; existing settings are preserved. Capture skips f
 
 Minimal region screen recorder for Windows. Drag a rectangle, press start, press F9, get an MP4 with system audio on your Desktop. Built in Rust on Windows Graphics Capture + Media Foundation — no Electron, no ffmpeg, no editor UI.
 
+The MP4 uses variable frame rate and real capture timestamps, not interpolated frames. Long static passages with audio may include a held frame every half second (up to five per second while draining queued audio) to keep muxing responsive. The original capture target and bitrate tiers are unchanged. Hardware acceleration is requested when available, not guaranteed.
+
+## 合成回归 / Synthetic checks
+
+开发机可执行以下检查：仅编码程序生成的动态条码和测试音，用 ffprobe 与 ffmpeg 解码对照帧号、顺序、时间戳与音轨时长。**不会录制桌面或系统声音**，也不替代实际 WGC、硬编码与 F9 验收。需 Python、ffprobe、ffmpeg，仅用于开发测试。
+
+```powershell
+cargo test --release
+cargo build --release
+python tests/verify_pacing.py target/release/saicord.exe
+```
+
 ## 许可
 
 MIT
@@ -126,4 +141,4 @@ MIT
 - 硬件编码器要求选区不小于约 145×49 像素，界面已限制为 160×64
 - 帧率是目标而非保证；高负载时优先保持操作流畅，日志分别记录主动节流和编码积压造成的跳帧
 - 点「开始」到真正出画面约 1 秒（编码器初始化），这段时间计时条显示「启动中」且不计时
-- 关闭声音时 MP4 里仍会带一条空的音轨（编码库实现限制，0 字节）
+- 关闭声音时仅写视频，不创建空音轨。
